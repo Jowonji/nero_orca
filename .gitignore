@@ -14,3 +14,10 @@ record_*.log
 
 # per-operator Rokoko glove calibration (rokoko/play.py --calibrate)
 rokoko/calib/
+
+# Internal development documents
+/docs/
+
+# Local Claude Code configuration
+/.claude/
+/CLAUDE.md
