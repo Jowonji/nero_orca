@@ -188,6 +188,16 @@ class ClientTest(unittest.TestCase):
         olds = [(o, n) for _, _, o, n in self.client.transitions()]
         self.assertEqual(olds, [(None, 2), (2, 4), (4, 3), (3, 2)])
 
+    def test_undocumented_state_is_invalid(self) -> None:
+        # The live daemon reported state 20 (not in vut::DeviceState) on 2026-12-03.
+        self.connect()
+        self.server.send_status(state=20)
+        self.assertTrue(wait_until(lambda: self.client.state(3) == 20))
+        self.server.send_pose()
+        self.assertTrue(wait_until(lambda: self.client.latest() is not None))
+        self.assertIsNone(self.client.latest_valid(max_age_s=1.0))
+        self.assertIsNone(self.client.latest_valid(max_age_s=1.0, require="rotation"))
+
     def test_stale_pose_rejected(self) -> None:
         self.connect()
         self.server.send_pose()
