@@ -31,6 +31,7 @@ import numpy as np
 from tracker.calibration import (
     DEFAULT_CONFIG,
     MAX_PIVOT_RMS_M,
+    MAX_PIVOT_STD_M,
     CalibrationError,
     TrackerCalibration,
     matrix_to_quat,
@@ -43,6 +44,28 @@ from tracker.stats import mean_quaternion
 from tracker.vut_client import DEFAULT_SOCKET, TrackerPose, TrackingStatus, VutClient, state_label
 
 STILL_SPREAD_M = 0.01  # a "hold still" window with more spread than this is retaken
+RAW_DIR = Path(__file__).resolve().parent.parent / "datasets" / "tracker" / "calib"  # gitignored
+
+
+def save_raw(raw_dir: Path, step: str, windows: list[list[TrackerPose]]) -> Path | None:
+    """Raw poses of each capture window, for later analysis (``window`` index per sample)."""
+    rows = [(i, p) for i, w in enumerate(windows) for p in w]
+    if not rows:
+        return None
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    path = raw_dir / f"{step}_{time.strftime('%Y%m%d_%H%M%S')}.npz"
+    np.savez_compressed(
+        path,
+        window=np.array([i for i, _ in rows], dtype=np.int16),
+        timestamp_ns=np.array([p.timestamp_ns for _, p in rows], dtype=np.int64),
+        recv_ns=np.array([p.recv_ns for _, p in rows], dtype=np.int64),
+        position=np.array([p.position for _, p in rows]),
+        orientation_xyzw=np.array([p.orientation for _, p in rows]),
+        state=np.array([-1 if p.state is None else p.state for _, p in rows], dtype=np.int16),
+        tracking=np.array([int(p.tracking) for _, p in rows], dtype=np.int8),
+        valid_epoch=np.array([p.valid_epoch for _, p in rows], dtype=np.int32),
+    )
+    return path
 
 
 class Session:
@@ -52,6 +75,7 @@ class Session:
         self._buf: list[TrackerPose] = []
         self.cli.add_listener(on_pose=self._on_pose)
         self.serial = args.serial
+        self.last_window: list[TrackerPose] = []
 
     def _on_pose(self, pose: TrackerPose) -> None:
         with self._lock:
@@ -103,6 +127,7 @@ class Session:
                 print(f"  ✗ 측정 중 {spread * 100:.1f} cm 움직였습니다 (허용 {STILL_SPREAD_M * 100:.0f} cm). 다시 합니다.")
                 continue
             q = mean_quaternion(np.array([x.orientation for x in poses]))
+            self.last_window = poses
             print(f"  ✓ {len(poses)} samples, spread {spread * 1000:.1f} mm")
             return p.mean(axis=0), quat_to_matrix(q)
 
@@ -163,6 +188,7 @@ def cmd_yaw(s: Session, args: argparse.Namespace) -> None:
         f"4/4 손을 '오른쪽'으로 {dist:.0f} cm 수평 이동한 뒤 정지.",
     )
     captures: list[tuple[np.ndarray, np.ndarray]] = []
+    windows: list[list[TrackerPose]] = []
     turns: list[float] = []
     for i, prompt in enumerate(prompts):
         while True:
@@ -175,6 +201,7 @@ def cmd_yaw(s: Session, args: argparse.Namespace) -> None:
         if i:
             print(f"    손 자세 변화 {turn:.0f}°")
         captures.append((p, r))
+        windows.append(s.last_window)
         turns.append(turn)
     res, return_err = yaw_from_captures(captures, calib.t_th)
     print("\n" + _yaw_report(res, return_err, used_wrist))
@@ -182,6 +209,7 @@ def cmd_yaw(s: Session, args: argparse.Namespace) -> None:
     calib.yaw_rad = res.yaw_rad
     calib.quality["yaw"] = _yaw_quality(res, return_err, captures, turns, used_wrist)
     print(f"saved -> {calib.save(args.config)}")
+    print(f"raw   -> {save_raw(args.raw_dir, 'yaw', windows)}")
 
 
 def _recompute_yaw_with_wrist(calib: TrackerCalibration) -> None:
@@ -207,8 +235,8 @@ def cmd_pivot(s: Session, args: argparse.Namespace) -> None:
     secs = args.seconds
     print(f"""
 [손목 오프셋(pivot) 캘리브레이션] 트래커에서 손목 중심까지의 거리를 구합니다.
-- 오른팔 전완(팔뚝)을 책상 모서리에 올려 고정하고, 손목 관절만 움직입니다. 팔뚝은 움직이지 마세요.
-- Enter 후 {secs:.0f}초 동안: 손목을 위아래로 젖히기(±40°)와 좌우로 꺾기(±20°)를 천천히 번갈아 반복합니다.""")
+- 트래커를 찬 팔의 전완(팔뚝)을 책상 모서리에 올려 고정하고, 손목 관절만 움직입니다. 팔뚝은 움직이지 마세요.
+- Enter 후 {secs:.0f}초 동안: 손목을 위아래로 크게(±40° 이상), 좌우로(±20° 이상), 원 그리기 순으로 천천히 반복합니다.""")
     while True:
         input("\n준비되면 Enter (바로 손목을 움직이기 시작) ")
         try:
@@ -218,11 +246,19 @@ def cmd_pivot(s: Session, args: argparse.Namespace) -> None:
         except CalibrationError as exc:
             print(f"  ✗ {exc}. 다시 합니다.")
             continue
-        ok = res.rms_m <= MAX_PIVOT_RMS_M
+        print(f"raw   -> {save_raw(args.raw_dir, 'pivot', [poses])}")
+        rms_ok = res.rms_m <= MAX_PIVOT_RMS_M
+        std_ok = res.max_std_m <= MAX_PIVOT_STD_M
+        ok = rms_ok and std_ok
+        verdict = "✓ 합격" if ok else "✗ 불합격: " + ", ".join(
+            ([f"잔차 {MAX_PIVOT_RMS_M * 1000:.0f} mm 초과 (팔뚝이 움직였을 수 있음)"] if not rms_ok else [])
+            + ([f"불확실도 {MAX_PIVOT_STD_M * 1000:.0f} mm 초과 (손목을 더 크게 움직이세요)"] if not std_ok else []))
+        sd = res.t_std * 1000
         print(f"""
 결과: 손목 중심 = 트래커 기준 ({res.t_th[0] * 100:+.1f}, {res.t_th[1] * 100:+.1f}, {res.t_th[2] * 100:+.1f}) cm,
   거리 {np.linalg.norm(res.t_th) * 100:.1f} cm, 잔차 RMS {res.rms_m * 1000:.1f} mm, 회전 범위 {res.rotation_span_deg:.0f}°, {res.samples} samples
-  {'✓ 합격' if ok else f'✗ 잔차가 {MAX_PIVOT_RMS_M * 1000:.0f} mm 초과: 팔뚝이 움직였을 수 있습니다'}""")
+  불확실도(1σ) x/y/z {sd[0]:.1f} / {sd[1]:.1f} / {sd[2]:.1f} mm
+  {verdict}""")
         if ok or input("  그래도 저장할까요? (yes/no) ").strip().lower() == "yes":
             break
     calib = _load_or_new(args.config)
@@ -230,6 +266,7 @@ def cmd_pivot(s: Session, args: argparse.Namespace) -> None:
     calib.t_th = res.t_th
     calib.mount = args.mount or calib.mount
     calib.quality["pivot"] = {"rms_mm": round(res.rms_m * 1000, 2), "span_deg": round(res.rotation_span_deg, 1),
+                              "std_mm": [round(float(v) * 1000, 2) for v in res.t_std],
                               "offset_cm": round(float(np.linalg.norm(res.t_th)) * 100, 1),
                               "when": time.strftime("%Y-%m-%dT%H:%M:%S")}
     _recompute_yaw_with_wrist(calib)
@@ -294,6 +331,7 @@ def main() -> None:
     parser.add_argument("--serial", default=None)
     parser.add_argument("--distance-cm", type=float, default=20.0, help="yaw: move distance")
     parser.add_argument("--seconds", type=float, default=15.0, help="pivot: capture time; check: run time (0 = until Ctrl+C)")
+    parser.add_argument("--raw-dir", type=Path, default=RAW_DIR, help="where raw capture poses are saved")
     parser.add_argument("--mount", default=None, help='pivot: free-text mount, e.g. "back of right hand"')
     parser.add_argument("--diag-accept-state18", action="store_true",
                         help="diagnostics only: treat raw state 18 as POSE")

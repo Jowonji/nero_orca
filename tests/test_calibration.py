@@ -149,6 +149,25 @@ class PivotTest(unittest.TestCase):
         self.assertLess(res.rms_m, 0.003)
         self.assertGreater(res.rotation_span_deg, 40)
 
+    def test_uncertainty_grows_when_rotation_is_small(self) -> None:
+        t_th = np.array([-0.019, 0.062, -0.009])
+        p, r = self._samples(t_th, np.zeros(3), n=1800, noise=0.002)
+        big = solve_pivot(p, r)
+        # same noise, rotations shrunk to ~40 %: same residual, larger offset uncertainty
+        rng = np.random.default_rng(9)
+        base = r[0]
+        small_r = []
+        for i in range(1800):
+            small_r.append(axis_angle([1, 0, 0], 16 * math.sin(i / 15)) @ axis_angle([0, 0, 1], 8 * math.cos(i / 23)) @ base)
+        small_r = np.array(small_r)
+        small_p = -np.einsum("nij,j->ni", small_r, t_th) + rng.normal(scale=0.002, size=(1800, 3))
+        small = solve_pivot(small_p, small_r, min_span_deg=10)
+        self.assertAlmostEqual(small.rms_m, big.rms_m, delta=0.001)
+        self.assertGreater(small.max_std_m, 2 * big.max_std_m)
+        self.assertEqual(big.t_std.shape, (3,))
+        # the estimate lies within a few sigma of the truth
+        self.assertLess(float(np.max(np.abs(big.t_th - t_th) / big.t_std)), 5.0)
+
     def test_rejects_too_little_rotation_or_data(self) -> None:
         p, r = self._samples(np.array([0, -0.05, 0]), np.zeros(3), n=300)
         with self.assertRaisesRegex(CalibrationError, "rotated"):

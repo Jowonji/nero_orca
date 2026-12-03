@@ -47,6 +47,8 @@ MIN_LINE_M = 0.08  # a calibration move shorter than this is rejected
 MAX_VERTICAL_SHARE = 0.5  # |vertical| / |move| above this is rejected (not a horizontal move)
 MAX_ORTHO_ERR_DEG = 30.0  # forward vs right moves must be 90° ± this
 MAX_PIVOT_RMS_M = 0.02
+MAX_PIVOT_STD_M = 0.005  # 1-sigma uncertainty of the mount offset, worst axis
+PIVOT_INDEPENDENT_HZ = 10.0  # 124 Hz samples are strongly correlated; count ~10 independent per second
 
 
 class CalibrationError(ValueError):
@@ -182,10 +184,21 @@ class PivotResult:
     rms_m: float
     rotation_span_deg: float
     samples: int
+    t_std: np.ndarray  # 1-sigma uncertainty of t_th per tracker axis (m)
+
+    @property
+    def max_std_m(self) -> float:
+        return float(np.max(self.t_std))
 
 
-def solve_pivot(positions_w: np.ndarray, rotations_w: np.ndarray, min_span_deg: float = 30.0) -> PivotResult:
-    """Least-squares ``p_i + R_i t = c`` for the fixed wrist point (``t`` in T, ``c`` in W)."""
+def solve_pivot(
+    positions_w: np.ndarray, rotations_w: np.ndarray, min_span_deg: float = 30.0, rate_hz: float = 124.0
+) -> PivotResult:
+    """Least-squares ``p_i + R_i t = c`` for the fixed wrist point (``t`` in T, ``c`` in W).
+
+    ``t_std``: σ²(AᵀA)⁻¹ with σ from the residual, inflated by √(rate / PIVOT_INDEPENDENT_HZ) because
+    consecutive samples are not independent; a small rotation range shows up as a large ``t_std``
+    even when the residual is small."""
     p = np.asarray(positions_w, dtype=np.float64).reshape(-1, 3)
     r = np.asarray(rotations_w, dtype=np.float64).reshape(-1, 3, 3)
     if len(p) < 20:
@@ -199,7 +212,11 @@ def solve_pivot(positions_w: np.ndarray, rotations_w: np.ndarray, min_span_deg: 
     t, c = x[:3], x[3:]
     resid = (p + np.einsum("nij,j->ni", r, t)) - c
     rms = float(math.sqrt(float(np.mean(np.sum(resid**2, axis=1)))))
-    return PivotResult(t, c, rms, span, len(p))
+    dof = max(a.shape[0] - 6, 1)
+    sigma2 = float(np.sum(resid**2)) / dof
+    cov = sigma2 * np.linalg.inv(a.T @ a) * max(rate_hz / PIVOT_INDEPENDENT_HZ, 1.0)
+    t_std = np.sqrt(np.clip(np.diag(cov)[:3], 0.0, None))
+    return PivotResult(t, c, rms, span, len(p), t_std)
 
 
 # --------------------------------------------------------------------------- applying it
