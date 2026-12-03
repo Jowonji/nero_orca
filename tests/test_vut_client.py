@@ -31,6 +31,7 @@ from tracker.vut_client import (
     DeviceState,
     MsgType,
     ProtocolError,
+    TrackingStatus,
     VutClient,
     decode_device_list,
     decode_message,
@@ -38,6 +39,7 @@ from tracker.vut_client import (
     decode_status,
     encode_hello,
     encode_message,
+    interpret_state,
     quat_angle_deg,
     quat_to_matrix,
 )
@@ -198,6 +200,29 @@ class ClientTest(unittest.TestCase):
         self.assertIsNone(self.client.latest_valid(max_age_s=1.0))
         self.assertIsNone(self.client.latest_valid(max_age_s=1.0, require="rotation"))
 
+    def test_state18_invalid_by_default_raw_kept(self) -> None:
+        self.connect()
+        self.server.send_status(state=18)
+        self.assertTrue(wait_until(lambda: self.client.state(3) == 18))
+        self.server.send_pose()
+        self.assertTrue(wait_until(lambda: self.client.latest() is not None))
+        pose = self.client.latest()
+        self.assertEqual((pose.state, pose.tracking), (18, TrackingStatus.INVALID))
+        self.assertEqual(self.client.tracking(3), TrackingStatus.INVALID)
+        self.assertIsNone(self.client.latest_valid(max_age_s=1.0))
+
+    def test_valid_epoch_counts_every_return_to_pose(self) -> None:
+        self.connect()
+        self.assertEqual(self.client.valid_epoch(3), 1)  # first READY after connect
+        for state, epoch in ((4, 1), (2, 2), (3, 2), (20, 2), (2, 3), (18, 3), (2, 4)):
+            self.server.send_status(state=state)
+            self.assertTrue(wait_until(lambda s=state: self.client.state(3) == s))
+            self.assertEqual(self.client.valid_epoch(3), epoch, f"after state {state}")
+        self.server.send_pose()
+        self.assertTrue(wait_until(lambda: self.client.latest_valid(max_age_s=1.0) is not None))
+        self.assertEqual(self.client.latest_valid(max_age_s=1.0).valid_epoch, 4)
+        self.assertEqual(self.client.latest().valid_epoch, 4)
+
     def test_stale_pose_rejected(self) -> None:
         self.connect()
         self.server.send_pose()
@@ -244,6 +269,7 @@ class ClientTest(unittest.TestCase):
         c = self.client.counters()
         self.assertEqual((c["connections"], c["disconnects"]), (2, 1))
         self.assertEqual(events, [True, False, True])
+        self.assertEqual(self.client.valid_epoch(3), 2)  # READY after reconnect is a new epoch
 
     def test_waits_for_server_to_appear(self) -> None:
         address = unique_address("late")
@@ -283,6 +309,59 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.client.latest(serial="BBB").position[0], 2.0)
         self.assertEqual(self.client.latest_valid(serial="AAA", max_age_s=1.0).position[0], 1.0)
         self.assertIsNone(self.client.latest(serial="ZZZ"))
+
+
+class InterpretStateTest(unittest.TestCase):
+    def test_table(self) -> None:
+        self.assertEqual(interpret_state(2), TrackingStatus.POSE)
+        self.assertEqual(interpret_state(4), TrackingStatus.ROTATION_ONLY)
+        self.assertEqual(interpret_state(18), TrackingStatus.INVALID)
+        self.assertEqual(interpret_state(18, accept_state18=True), TrackingStatus.POSE)
+        for raw in (20, None, 0, 1, 3, 5, 6, 7, 8, 9, 16, 17, 19, 34, 0x12 | 0x20, 255, -1):
+            for opt in (False, True):
+                self.assertEqual(interpret_state(raw, opt), TrackingStatus.INVALID, (raw, opt))
+
+    def test_no_bit_masking(self) -> None:
+        # Values sharing the low bits of READY/ROTATION_ONLY are not promoted.
+        for raw in (0x22, 0x42, 0x82, 0x24, 0x0A, 0x0C):
+            self.assertEqual(interpret_state(raw, accept_state18=True), TrackingStatus.INVALID)
+
+
+class Accept18ClientTest(unittest.TestCase):
+    def test_option_only_promotes_18(self) -> None:
+        server = FakeVutServer()
+        self.addCleanup(server.close)
+        server.devices = [(3, 18, b"FAKE0001")]
+        client = VutClient(server.address, poll_s=0.05, accept_state18=True)
+        self.addCleanup(client.stop)
+        client.start()
+        self.assertTrue(client.wait_connected(2.0))
+        self.assertTrue(server.wait_client())
+        self.assertTrue(wait_until(lambda: client.state(3) == 18))
+        server.send_pose()
+        self.assertTrue(wait_until(lambda: client.latest_valid(max_age_s=1.0) is not None))
+        pose = client.latest_valid(max_age_s=1.0)
+        self.assertEqual((pose.state, pose.tracking, pose.valid_epoch), (18, TrackingStatus.POSE, 1))
+        server.send_status(state=20)
+        self.assertTrue(wait_until(lambda: client.state(3) == 20))
+        self.assertIsNone(client.latest_valid(max_age_s=1.0))
+        self.assertIsNone(client.latest_valid(max_age_s=1.0, require="rotation"))
+
+
+class RecorderTest(unittest.TestCase):
+    def test_raw_and_interpreted_recorded_separately(self) -> None:
+        from tracker.listen import Recorder
+
+        rec = Recorder()
+        for raw, epoch in ((2, 1), (18, 1), (None, 0)):
+            pose = decode_pose(pose_payload(), recv_ns=1, state=raw)
+            rec.on_pose(
+                __import__("dataclasses").replace(pose, tracking=interpret_state(raw), valid_epoch=epoch)
+            )
+        a = rec.arrays()
+        self.assertEqual(a["state"].tolist(), [2, 18, -1])
+        self.assertEqual(a["tracking"].tolist(), [int(TrackingStatus.POSE), 0, 0])
+        self.assertEqual(a["valid_epoch"].tolist(), [1, 1, 0])
 
 
 class StatsTest(unittest.TestCase):

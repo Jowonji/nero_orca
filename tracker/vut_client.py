@@ -20,11 +20,25 @@ quaternion ``(qx, qy, qz, qw)`` in the HTC / SteamVR (OpenVR) right-handed frame
 to the map built by VIVE Hub's tracker setup. ``timestamp_ns`` is the server's CLOCK_MONOTONIC,
 the same clock as ``time.monotonic_ns()``, so ``recv_ns - timestamp_ns`` is the delivery latency.
 
-Validity: poses keep flowing in degraded states, so a pose is only usable for position while its
-device reports ``DeviceState.READY``; ``ROTATION_ONLY`` keeps the orientation but not the position.
-``VutClient.latest_valid`` applies those rules plus a freshness limit, and the state map is
-cleared on every disconnect so nothing is trusted after a reconnect until the server reports
-``READY`` again.
+Validity: poses keep flowing in degraded states, so the raw device state (as the server sends it)
+is turned into a ``TrackingStatus`` by an explicit table (``interpret_state``), never by masking:
+
+    raw 2 (READY)            -> POSE           position + orientation usable
+    raw 4 (ROTATION_ONLY)    -> ROTATION_ONLY  orientation only (position is frozen by the tracker)
+    raw 18 (0x10 | 2)        -> INVALID, or POSE only with ``accept_state18=True`` (diagnostics/sim)
+    raw 20 (0x10 | 4)        -> INVALID
+    anything else            -> INVALID
+
+18/20 are not in ``vut::DeviceState``: the live server sent them on 2026-12-03. tracker_server's own
+state machine splits the tracker's status byte into ``raw & 0x07`` (pose status) and ``raw & 0xF8``
+(flags) and the SDK bridge forwards the unmasked byte, so 18/20 look like Running_good /
+Rotation_only plus an undocumented flag 0x10. That reading is a hypothesis, hence the opt-in.
+
+``VutClient.latest_valid`` applies the table plus a freshness limit, and the state map is cleared
+on every disconnect so nothing is trusted after a reconnect until the server reports a valid state
+again. ``valid_epoch`` increments on every transition into POSE (including the first after a
+(re)connect): a consumer must re-anchor whenever the epoch changes or ``latest_valid`` returned
+None since its last anchor, however short the interruption was.
 
     with VutClient() as cli:                  # background thread, auto-reconnect
         cli.wait_connected(2.0)
@@ -33,6 +47,7 @@ cleared on every disconnect so nothing is trusted after a reconnect until the se
 
 from __future__ import annotations
 
+import dataclasses
 import enum
 import itertools
 import logging
@@ -106,6 +121,29 @@ class DeviceState(enum.IntEnum):
         return self.name.replace("_", " ").capitalize()
 
 
+class TrackingStatus(enum.IntEnum):
+    """What a raw state allows (``interpret_state``)."""
+
+    INVALID = 0
+    ROTATION_ONLY = 1
+    POSE = 2
+
+
+STATE18_FLAGGED_READY = 0x10 | DeviceState.READY  # observed live, meaning of 0x10 unknown
+STATE20_FLAGGED_ROTATION_ONLY = 0x10 | DeviceState.ROTATION_ONLY
+
+
+def interpret_state(raw: int | None, accept_state18: bool = False) -> TrackingStatus:
+    """Explicit raw-state table; unknown or unconfirmed values are INVALID (no bit masking)."""
+    if raw == DeviceState.READY:
+        return TrackingStatus.POSE
+    if raw == DeviceState.ROTATION_ONLY:
+        return TrackingStatus.ROTATION_ONLY
+    if raw == STATE18_FLAGGED_READY and accept_state18:
+        return TrackingStatus.POSE
+    return TrackingStatus.INVALID
+
+
 def state_label(state: int | None) -> str:
     if state is None:
         return "Unknown"
@@ -130,7 +168,9 @@ class TrackerPose:
     velocity: np.ndarray  # (3,) m/s, 0 if unknown
     angular_velocity: np.ndarray  # (3,) rad/s, 0 if unknown
     flags: int
-    state: int | None = None  # device state known when the pose arrived
+    state: int | None = None  # raw device state known when the pose arrived
+    tracking: TrackingStatus = TrackingStatus.INVALID  # interpreted at arrival
+    valid_epoch: int = 0  # device's valid_epoch at arrival (see module docstring)
 
     @property
     def latency_s(self) -> float:
@@ -290,7 +330,10 @@ class VutClient:
         connect_timeout_s: float = 1.0,
         backoff_s: tuple[float, float] = (0.2, 2.0),
         poll_s: float = 0.2,
+        accept_state18: bool = False,
     ) -> None:
+        """``accept_state18`` treats raw state 18 as POSE. It rests on an unconfirmed reading of
+        the 0x10 flag: use it only for diagnostics and simulation, never to drive hardware."""
         self.socket_path = socket_path
         self.client_name = client_name
         self.subscribe_mask = int(subscribe_mask)
@@ -298,6 +341,9 @@ class VutClient:
         self.connect_timeout_s = float(connect_timeout_s)
         self.backoff_s = (float(backoff_s[0]), float(backoff_s[1]))
         self.poll_s = float(poll_s)
+        self.accept_state18 = bool(accept_state18)
+        if self.accept_state18:
+            logger.warning("vut: raw state 18 accepted as tracking (diagnostic/simulation only)")
 
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
@@ -311,6 +357,7 @@ class VutClient:
         self._latest: dict[int, TrackerPose] = {}
         self._states: dict[int, int] = {}
         self._names: dict[int, str] = {}
+        self._epochs: dict[int, int] = {}
         self._transitions: deque[tuple[int, int, int | None, int]] = deque(maxlen=1000)
         self._pose_listeners: list[PoseListener] = []
         self._status_listeners: list[StatusListener] = []
@@ -495,7 +542,12 @@ class VutClient:
             device_id = COUNT.unpack_from(payload)[0] if len(payload) >= COUNT.size else 0
             with self._lock:
                 state = self._states.get(device_id)
-            pose = decode_pose(payload, recv_ns, state)
+                epoch = self._epochs.get(device_id, 0)
+            pose = dataclasses.replace(
+                decode_pose(payload, recv_ns, state),
+                tracking=interpret_state(state, self.accept_state18),
+                valid_epoch=epoch,
+            )
             with self._lock:
                 self._latest[pose.device_id] = pose
                 if pose.serial:
@@ -527,11 +579,16 @@ class VutClient:
         with self._lock:
             old = self._states.get(device_id)
             self._states[device_id] = int(state)
+            was = interpret_state(old, self.accept_state18)
+            now = interpret_state(state, self.accept_state18)
+            if was != TrackingStatus.POSE and now == TrackingStatus.POSE:
+                self._epochs[device_id] = self._epochs.get(device_id, 0) + 1
             if old != state:
                 self._transitions.append((recv_ns, device_id, old, int(state)))
         if old != state:
             logger.info(
-                "vut: device %d %s -> %s", device_id, state_label(old), state_label(state)
+                "vut: device %d %s -> %s (%s -> %s)", device_id, state_label(old),
+                state_label(state), was.name, now.name,
             )
 
     # ------------------------------------------------------------- requests
@@ -595,6 +652,14 @@ class VutClient:
         with self._lock:
             return self._states.get(device_id)
 
+    def tracking(self, device_id: int) -> TrackingStatus:
+        """Current interpreted status (INVALID while unknown or disconnected)."""
+        return interpret_state(self.state(device_id), self.accept_state18)
+
+    def valid_epoch(self, device_id: int) -> int:
+        with self._lock:
+            return self._epochs.get(device_id, 0)
+
     def names(self) -> dict[int, str]:
         with self._lock:
             return dict(self._names)
@@ -640,7 +705,9 @@ class VutClient:
     ) -> TrackerPose | None:
         """Newest pose only if connected, fresh, and the device's *current* state allows it.
 
-        ``require="position"`` needs READY; ``"rotation"`` also accepts ROTATION_ONLY.
+        ``require="position"`` needs ``TrackingStatus.POSE``; ``"rotation"`` also accepts
+        ``ROTATION_ONLY``. The returned pose's ``tracking``/``valid_epoch`` are re-stamped with the
+        current values.
         """
         if require not in ("position", "rotation"):
             raise ValueError("require must be 'position' or 'rotation'")
@@ -654,10 +721,11 @@ class VutClient:
             state = self._states.get(dev)
         if pose is None or state is None:
             return None
-        ok = {DeviceState.READY} if require == "position" else {DeviceState.READY, DeviceState.ROTATION_ONLY}
-        if state not in ok or pose.age_s() > max_age_s:
+        status = interpret_state(state, self.accept_state18)
+        ok = {TrackingStatus.POSE} if require == "position" else {TrackingStatus.POSE, TrackingStatus.ROTATION_ONLY}
+        if status not in ok or pose.age_s() > max_age_s:
             return None
-        return pose
+        return dataclasses.replace(pose, tracking=status, valid_epoch=self.valid_epoch(dev))
 
     # ------------------------------------------------------------- helpers
 

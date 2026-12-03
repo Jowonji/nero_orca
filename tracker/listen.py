@@ -9,8 +9,10 @@ and a paired tracker. Nothing here talks to the robot.
     $PY -m tracker.listen --seconds 0              # until Ctrl+C
     $PY -m tracker.listen --seconds 30 --out datasets/tracker/static_30s.npz   # raw log
     $PY -m tracker.listen --serial FA61N3B00323    # pick one tracker when several are paired
+    $PY -m tracker.listen --diag-accept-state18    # diagnostics only: raw state 18 counts as POSE
 
-Each line shows the device state (Ready / Rotation only / Lost tracking ...), the receive rate,
+Each line shows the raw device state (Ready / Rotation only / State 18 ...) with the interpreted
+tracking status (POSE / ROTATION_ONLY / INVALID, ``vut_client.interpret_state``), the receive rate,
 the latency (receive time - server timestamp, same CLOCK_MONOTONIC), the raw OpenVR position,
 and the change since the first pose: Δpos in cm and Δrot as a world-frame rotation vector in deg
 (use it for the axis check: move/rotate along one axis at a time). The end summary has rate,
@@ -35,10 +37,11 @@ import numpy as np
 from tracker.stats import format_summary, summarize
 from tracker.vut_client import (
     DEFAULT_SOCKET,
-    DeviceState,
     TrackerPose,
     TrackerStatus,
+    TrackingStatus,
     VutClient,
+    interpret_state,
     state_label,
 )
 
@@ -94,7 +97,9 @@ class Recorder:
             "velocity": np.array([p.velocity for p in poses], dtype=np.float64).reshape(-1, 3),
             "angular_velocity": np.array([p.angular_velocity for p in poses], dtype=np.float64).reshape(-1, 3),
             "flags": np.array([p.flags for p in poses], dtype=np.uint32),
-            "state": np.array(state, dtype=np.int16),
+            "state": np.array(state, dtype=np.int16),  # raw, -1 = unknown
+            "tracking": np.array([int(p.tracking) for p in poses], dtype=np.int8),  # TrackingStatus
+            "valid_epoch": np.array([p.valid_epoch for p in poses], dtype=np.int32),
         }
 
     def status_arrays(self) -> dict[str, np.ndarray]:
@@ -110,7 +115,7 @@ class Recorder:
 
 def _line(cli: VutClient, dev: int, origin: dict[int, TrackerPose], window: dict[int, list[TrackerPose]]) -> str:
     pose = cli.latest(device_id=dev)
-    state = state_label(cli.state(dev))
+    state = f"{state_label(cli.state(dev))}/{cli.tracking(dev).name}"
     recent = window.get(dev, [])
     if pose is None:
         return f"dev {dev} [{state}] no pose"
@@ -136,6 +141,8 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=None, help="save raw poses/statuses (.npz)")
     parser.add_argument("--gap-ms", type=float, default=50.0, help="dropout threshold for the summary")
     parser.add_argument("--quiet", action="store_true", help="no per-second lines")
+    parser.add_argument("--diag-accept-state18", action="store_true",
+                        help="diagnostics only: interpret raw state 18 as POSE (unconfirmed 0x10 flag)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 
@@ -148,7 +155,7 @@ def main() -> None:
         with window_lock:
             window.setdefault(pose.device_id, []).append(pose)
 
-    cli = VutClient(args.socket, client_name="nero_orca_listen")
+    cli = VutClient(args.socket, client_name="nero_orca_listen", accept_state18=args.diag_accept_state18)
     cli.add_listener(on_pose=on_pose, on_status=rec.on_status)
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
@@ -195,18 +202,25 @@ def main() -> None:
         print(f"-- device {dev} ({a['serial'][0] if a['serial'].size else '?'}) all poses")
         print(format_summary(summarize(a["timestamp_ns"], a["recv_ns"], a["position"],
                                        a["orientation_xyzw"], gap_threshold_ms=args.gap_ms)))
-        ready = a["state"] == int(DeviceState.READY)
+        ready = a["tracking"] == int(TrackingStatus.POSE)
         counts = {state_label(int(s)) if s >= 0 else "Unknown": int(np.count_nonzero(a["state"] == s))
                   for s in np.unique(a["state"])}
-        print(f"poses by state at arrival: {counts}")
+        tcounts = {TrackingStatus(int(s)).name: int(np.count_nonzero(a["tracking"] == s))
+                   for s in np.unique(a["tracking"])}
+        print(f"poses by raw state at arrival: {counts}")
+        print(f"poses by tracking status at arrival: {tcounts}  valid epochs seen: "
+              f"{sorted(set(a['valid_epoch'].tolist()))}")
         if 2 <= np.count_nonzero(ready) < a["state"].size:
-            print(f"-- device {dev} READY poses only")
+            print(f"-- device {dev} POSE-valid poses only")
             print(format_summary(summarize(a["timestamp_ns"][ready], a["recv_ns"][ready],
                                            a["position"][ready], a["orientation_xyzw"][ready],
                                            gap_threshold_ms=args.gap_ms)))
     print("state transitions:")
     for recv_ns, dev, old, new in cli.transitions():
-        print(f"  t={(recv_ns - start_ns) * 1e-9:8.3f} s dev {dev}: {state_label(old)} -> {state_label(new)}")
+        was = interpret_state(old, cli.accept_state18).name
+        now = interpret_state(new, cli.accept_state18).name
+        print(f"  t={(recv_ns - start_ns) * 1e-9:8.3f} s dev {dev}: {state_label(old)} -> {state_label(new)}"
+              f"  ({was} -> {now})")
     print(f"client: {cli.counters()}  last_error={cli.last_error!r}")
 
     if args.out is not None:
@@ -216,6 +230,9 @@ def main() -> None:
             "server_version": cli.server_version,
             "start_monotonic_ns": start_ns,
             "frame": "OpenVR right-handed (y up), metres; orientation qx,qy,qz,qw",
+            "state": "raw device state as sent by the server (-1 unknown)",
+            "tracking": "interpreted TrackingStatus: 0 INVALID, 1 ROTATION_ONLY, 2 POSE",
+            "accept_state18": cli.accept_state18,
             "counters": cli.counters(),
             "transitions": cli.transitions(),
             "argv": sys.argv,
