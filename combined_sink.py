@@ -493,6 +493,24 @@ class CombinedNeroOrcaSink(RecordableSink):
         as the depth camera."""
         self._wrist_positions.update_metric(palm_xyz, pitch, hand_rot)
 
+    def update_robot_pose(self, xyz_base: np.ndarray, rot_base: np.ndarray | None, epoch: int) -> None:
+        """Wrist pose already in the Nero base frame (calibrated tracker): no camera mapping or
+        metric_scale; a new ``epoch`` re-anchors the arm (``arm_ik`` robot-frame input)."""
+        self._wrist_positions.update_robot_pose(xyz_base, rot_base, epoch)
+
+    def invalidate_arm_input(self) -> None:
+        """No valid arm input right now: hold, re-anchor on the next valid sample."""
+        self._wrist_positions.invalidate()
+
+    def set_robot_frame_scale(self, scale: float) -> None:
+        assert self._arm_ik is not None, "connect() first"
+        with self._lock:
+            self._arm_ik.robot_frame_scale = float(scale)
+
+    @property
+    def arm_holding(self) -> bool:
+        return self._arm_ik is None or self._arm_ik.holding
+
     def go_home(self) -> None:
         assert self._model is not None and self._data is not None
         with self._lock:

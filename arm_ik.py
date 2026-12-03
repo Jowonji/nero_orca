@@ -17,6 +17,14 @@ Smoothing / robustness:
 - EE target speed is capped so a tracking glitch cannot yank the arm.
 - nullspace term pulls the redundant DoF toward rest so the elbow stops wandering.
 - stale wrist position (hand lost) holds the current pose; re-detection re-anchors without a jump.
+
+Robot-frame input (``WristPositionMirror.update_robot_pose``, e.g. the calibrated VIVE tracker):
+the sample is already the wrist point and orientation in the Nero base frame, so ``_cam_to_robot``,
+the mirror sign and ``metric_scale`` are *not* applied; only ``robot_frame_scale`` (default 1.0),
+the same metric filter, clamps, speed limits and IK. It re-anchors whenever the source's validity
+epoch changes or the source invalidates (``invalidate``), however short the gap, and then holds for
+``robot_frame_hold_s`` while re-anchoring to every sample (the tracker settles a few mm after
+recovering), so a relocalisation jump never reaches the arm.
 """
 
 from __future__ import annotations
@@ -97,6 +105,10 @@ PICK_J4_MIN = math.radians(15.0)
 # tracking hold 5 times in 36 s. Below hardware.NERO_MAX_JOINT_SPEED (0.6) on purpose.
 PICK_MAX_JOINT_SPEED = 0.4  # rad/s; run the arm at --nero-speed 20
 WRIST_TIMEOUT = 0.5  # s without a new MediaPipe sample → hold and re-anchor later
+# Robot-frame (tracker) input: hold after every (re)anchor. P1: the tracker settled 3.9-4.6 mm
+# (max 6 mm) within the first second after recovering from occlusion / power cycle.
+ROBOT_FRAME_HOLD_S = 1.0
+ROBOT_FRAME_SCALE = 1.0  # m of EE per m of wrist; the tracker is metric and already in base axes
 MIN_PALM_WIDTH = 0.02
 
 # RGB-D mode: camera frame x right, y down, z away from the camera.
@@ -173,6 +185,8 @@ class WristPosition:
     palm_xyz: np.ndarray | None = None  # (3,) camera frame, meters
     hand_pitch: float | None = None  # rad, wrist->middle MCP below the camera's horizontal
     hand_rot: np.ndarray | None = None  # (3, 3) hand orientation, camera convention; used relatively
+    frame: str = "camera"  # "camera" (x right, y down, z away) or "robot" (Nero base, already mapped)
+    epoch: tuple | None = None  # (source validity epoch, mirror invalidation count); a change re-anchors
 
     @property
     def metric(self) -> bool:
@@ -221,6 +235,7 @@ class WristPositionMirror:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._latest: WristPosition | None = None
+        self._invalidations = 0  # part of the robot-frame epoch: a gap shorter than a tick still re-anchors
 
     def update_from_landmarks(self, landmarks: object) -> None:
         wrist = getattr(landmarks, "wrist_position", None)
@@ -280,6 +295,36 @@ class WristPositionMirror:
                 hand_pitch=pitch,
                 hand_rot=rot,
             )
+
+    def update_robot_pose(self, xyz_base: np.ndarray, rot_base: np.ndarray | None, epoch: int) -> None:
+        """Wrist point (m) and orientation (3x3) already in the Nero base frame, e.g. a calibrated
+        tracker. ``epoch`` is the source's validity epoch: a new value re-anchors the arm."""
+        xyz = np.asarray(xyz_base, dtype=np.float64).reshape(-1)
+        if xyz.shape[0] != 3 or not np.all(np.isfinite(xyz)):
+            self.invalidate()
+            return
+        rot = None
+        if rot_base is not None:
+            rot = np.asarray(rot_base, dtype=np.float64)
+            if rot.shape != (3, 3) or not np.all(np.isfinite(rot)):
+                self.invalidate()
+                return
+        with self._lock:
+            self._latest = WristPosition(
+                wrist_image=HOLD_CUE.copy(),
+                stamp=time.perf_counter(),
+                palm_xyz=xyz.copy(),
+                hand_rot=None if rot is None else rot.copy(),
+                frame="robot",
+                epoch=(int(epoch), self._invalidations),
+            )
+
+    def invalidate(self) -> None:
+        """The source has no valid sample (tracking lost, rotation only, stale): the arm holds
+        and re-anchors on the next valid sample, regardless of how long the gap was."""
+        with self._lock:
+            self._latest = None
+            self._invalidations += 1
 
     def snapshot(self) -> WristPosition | None:
         with self._lock:
@@ -365,6 +410,11 @@ class NeroArmIK:
         self._rot_target = np.eye(3)
         self._rot_origin: np.ndarray | None = None
         self._rot_filter = OneEuroFilter(ORIENT_FILTER_MIN_CUTOFF, ORIENT_FILTER_BETA, FILTER_D_CUTOFF)
+        self.robot_frame_scale = ROBOT_FRAME_SCALE
+        self.robot_frame_hold_s = ROBOT_FRAME_HOLD_S
+        self._frame = "camera"
+        self._epoch: int | None = None
+        self._hold_until = 0.0
 
     @property
     def home_q(self) -> np.ndarray:
@@ -416,6 +466,14 @@ class NeroArmIK:
         self._last_solve = None
         self._pitch_zero = None
         self._wrist_teleop = 0.0
+        self._frame = "camera"
+        self._epoch = None
+        self._hold_until = 0.0
+
+    @property
+    def holding(self) -> bool:
+        """True while the arm is held: no anchor yet / input lost, or the post-anchor settle hold."""
+        return self._origin is None or time.perf_counter() < self._hold_until
 
     @property
     def wrist_deg(self) -> float:
@@ -433,6 +491,8 @@ class NeroArmIK:
 
     def _offset(self, cue: np.ndarray) -> np.ndarray:
         assert self._origin is not None
+        if self._frame == "robot":
+            return self.robot_frame_scale * (cue - self._origin)
         if self._metric:
             d = cue - self._origin
             return self.metric_scale * np.array(
@@ -452,7 +512,10 @@ class NeroArmIK:
         self._last_solve = now
 
         stale = wrist is None or now - wrist.stamp > WRIST_TIMEOUT
-        if stale or (self._origin is not None and wrist.metric != self._metric):
+        source_changed = self._origin is not None and not stale and (
+            wrist.metric != self._metric or wrist.frame != self._frame or wrist.epoch != self._epoch
+        )
+        if stale or source_changed:
             # Hand lost (or cue type changed): hold, re-anchor on the next detection.
             if self._origin is not None:
                 self._origin = None
@@ -464,6 +527,10 @@ class NeroArmIK:
 
         if self._origin is None:
             self._metric = wrist.metric
+            self._frame = wrist.frame
+            self._epoch = wrist.epoch
+            if self._frame == "robot":
+                self._hold_until = now + self.robot_frame_hold_s
             self._filter = self._metric_filter if self._metric else self._image_filter
             self._origin = wrist.cue.copy()
             self._filter.reset(wrist.cue)
@@ -474,6 +541,15 @@ class NeroArmIK:
                 # Keep the current wrist angle: re-acquiring the hand must not jump it.
                 self._pitch_zero = wrist.hand_pitch - math.radians(self._wrist_teleop / PICK_WRIST_SCALE)
                 self._pitch_filter.reset(np.array([wrist.hand_pitch]))
+            return self._q.copy()
+
+        if self._frame == "robot" and now < self._hold_until:
+            # Settle hold: keep re-anchoring to the live sample so the settling never moves the arm.
+            self._origin = wrist.cue.copy()
+            self._filter.reset(wrist.cue)
+            if self._orient and wrist.hand_rot is not None:
+                self._rot_origin = wrist.hand_rot.copy()
+                self._rot_filter.reset(np.zeros(3))
             return self._q.copy()
 
         cue = self._filter(wrist.cue, dt)
@@ -518,7 +594,10 @@ class NeroArmIK:
         delta_cam = hand_rot @ self._rot_origin.T
         rotvec = Rotation.from_matrix(delta_cam).as_rotvec()
         rotvec = self._rot_filter(rotvec, dt)
-        delta_robot = self._cam_to_robot @ Rotation.from_rotvec(rotvec).as_matrix() @ self._cam_to_robot.T
+        if self._frame == "robot":  # already a base-frame delta: no camera conjugation
+            delta_robot = Rotation.from_rotvec(rotvec).as_matrix()
+        else:
+            delta_robot = self._cam_to_robot @ Rotation.from_rotvec(rotvec).as_matrix() @ self._cam_to_robot.T
         goal = delta_robot @ self._anchor_rot
         step = Rotation.from_matrix(goal @ self._rot_target.T).as_rotvec()
         angle = float(np.linalg.norm(step))
