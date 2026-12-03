@@ -154,6 +154,24 @@ def estimate_yaw(forward_move_w: np.ndarray, right_move_w: np.ndarray) -> YawRes
     return YawResult(yaw, f_len, r_len, f_share, r_share, ortho, float(resid))
 
 
+def wrist_point_w(p_wt: np.ndarray, r_wt: np.ndarray, t_th: np.ndarray) -> np.ndarray:
+    """Wrist point in tracker world: ``p + R t`` (``t`` = mount offset in the tracker frame)."""
+    return np.asarray(p_wt, dtype=np.float64) + np.asarray(r_wt, dtype=np.float64) @ np.asarray(t_th, dtype=np.float64)
+
+
+def yaw_from_captures(captures: list[tuple[np.ndarray, np.ndarray]], t_th: np.ndarray) -> tuple[YawResult, float]:
+    """Yaw from the four still captures (start, forward, start again, right), each ``(p_WT, R_WT)``.
+
+    The moves are taken between **wrist points** (``t_th`` = 0 falls back to the tracker origin), so
+    a hand that turns while it is carried does not bend the measured direction: the tracker sits a
+    few cm from the wrist, and a 50° turn alone would move it ~6 cm. Returns (result, return error m).
+    """
+    if len(captures) != 4:
+        raise CalibrationError(f"need 4 captures (start, forward, start, right), got {len(captures)}")
+    s0, f, s1, r = (wrist_point_w(p, rot, t_th) for p, rot in captures)
+    return estimate_yaw(f - s0, r - s1), float(np.linalg.norm(s1 - s0))
+
+
 # --------------------------------------------------------------------------- pivot (mount offset)
 
 

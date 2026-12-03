@@ -19,6 +19,7 @@ from tracker.calibration import (
     rot_z,
     rotation_angle_deg,
     solve_pivot,
+    yaw_from_captures,
 )
 
 
@@ -101,6 +102,29 @@ class YawTest(unittest.TestCase):
             estimate_yaw(good_f, w.move_w([0, -0.2, 0]))  # moved to the robot's left
         with self.assertRaisesRegex(CalibrationError, "apart"):
             estimate_yaw(good_f, w.move_w([-0.15, 0.1, 0]))
+
+
+class YawFromCapturesTest(unittest.TestCase):
+    def test_wrist_point_removes_hand_turn_error(self) -> None:
+        """The hand turns 50° about the wrist while carried right: the tracker origin bends the
+        measured direction, the wrist point does not."""
+        w = World(-96.0)
+        t_th = np.array([0.0, -0.02, 0.07])  # wrist 7 cm behind (horizontal) and 2 cm below the tracker
+        wrist0 = np.array([0.1, 1.0, 0.3])
+        r_start = axis_angle([0, 1, 0], 10)
+        r_turned = axis_angle([0, 1, 0], 60) @ axis_angle([1, 0, 0], 8)  # ~50° turn
+        wrists = [wrist0, wrist0 + w.move_w([-0.2, 0, 0]), wrist0, wrist0 + w.move_w([0, 0.2, 0])]
+        rots = [r_start, r_start, r_start, r_turned]
+        captures = [(c - r @ t_th, r) for c, r in zip(wrists, rots)]  # tracker poses
+        res, ret = yaw_from_captures(captures, t_th)
+        self.assertAlmostEqual(math.degrees(res.yaw_rad), -96.0, places=6)
+        self.assertAlmostEqual(ret, 0.0, places=9)
+        naive, _ = yaw_from_captures(captures, np.zeros(3))
+        self.assertGreater(abs(math.degrees(naive.yaw_rad) + 96.0), 3.0)
+
+    def test_needs_four_captures(self) -> None:
+        with self.assertRaises(CalibrationError):
+            yaw_from_captures([(np.zeros(3), np.eye(3))] * 3, np.zeros(3))
 
 
 class PivotTest(unittest.TestCase):

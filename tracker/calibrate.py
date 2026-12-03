@@ -6,8 +6,8 @@ measures when you press Enter, so you control the timing. Results are merged int
 ``~/.config/nero_orca/tracker.yaml`` (outside the repository; ``--config`` to change).
 
     PY=../orca_teleop/.venv/bin/python
-    $PY -m tracker.calibrate yaw        # X/Y line moves → heading of the tracker map vs the robot
-    $PY -m tracker.calibrate pivot      # rotate the wrist about a fixed point → mount offset
+    $PY -m tracker.calibrate pivot      # rotate the wrist about a fixed point → mount offset (do first)
+    $PY -m tracker.calibrate yaw        # X/Y line moves of the wrist point → heading of the map vs the robot
     $PY -m tracker.calibrate neutral    # hand in the neutral pose → stored for diagnostics
     $PY -m tracker.calibrate check      # live wrist motion in robot axes (forward = -X, right = +Y, up = +Z)
     $PY -m tracker.calibrate show       # print the saved calibration
@@ -33,10 +33,11 @@ from tracker.calibration import (
     MAX_PIVOT_RMS_M,
     CalibrationError,
     TrackerCalibration,
-    estimate_yaw,
+    matrix_to_quat,
     quat_to_matrix,
     rotation_angle_deg,
     solve_pivot,
+    yaw_from_captures,
 )
 from tracker.stats import mean_quaternion
 from tracker.vut_client import DEFAULT_SOCKET, TrackerPose, TrackingStatus, VutClient, state_label
@@ -116,38 +117,90 @@ def _load_or_new(path: Path) -> TrackerCalibration:
         return TrackerCalibration()
 
 
+YAW_MAX_TURN_DEG = 15.0  # hand turn vs the start capture above which a yaw capture is retaken
+
+
+def _yaw_report(res, return_err: float, used_wrist: bool) -> str:
+    return (f"결과: yaw {math.degrees(res.yaw_rad):+.1f}°  (기준점: {'손목점 (pivot 반영)' if used_wrist else '트래커 원점 (pivot 전)'})\n"
+            f"  앞 이동 {res.forward_len_m * 100:.1f} cm (수직 성분 {res.forward_vertical_share * 100:.0f}%), "
+            f"오른쪽 이동 {res.right_len_m * 100:.1f} cm (수직 성분 {res.right_vertical_share * 100:.0f}%)\n"
+            f"  두 방향 직교 오차 {res.ortho_err_deg:.1f}°, 적합 잔차 {res.residual_deg:.1f}°, 복귀 오차 {return_err * 100:.1f} cm")
+
+
+def _yaw_quality(res, return_err: float, captures, turns, used_wrist: bool) -> dict:
+    def r(v, n=1):  # plain floats for yaml.safe_dump (numpy scalars are refused)
+        return round(float(v), n)
+
+    return {
+        "forward_cm": r(res.forward_len_m * 100), "right_cm": r(res.right_len_m * 100),
+        "forward_vertical_pct": r(res.forward_vertical_share * 100),
+        "right_vertical_pct": r(res.right_vertical_share * 100),
+        "ortho_err_deg": r(res.ortho_err_deg, 2), "residual_deg": r(res.residual_deg, 2),
+        "return_err_cm": r(return_err * 100), "hand_turn_deg": [r(t) for t in turns],
+        "reference": "wrist point" if used_wrist else "tracker origin",
+        # raw captures (tracker world) so a later pivot can recompute the yaw without redoing it
+        "captures": [{"p": [float(v) for v in p], "q_xyzw": [float(v) for v in matrix_to_quat(r)]} for p, r in captures],
+        "when": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+
+
 def cmd_yaw(s: Session, args: argparse.Namespace) -> None:
     dist = args.distance_cm
+    calib = _load_or_new(args.config)
+    used_wrist = bool(np.linalg.norm(calib.t_th) > 0)
     print(f"""
 [Yaw 캘리브레이션] 로봇 기준 X/Y 방향을 트래커 맵에 맞춥니다.
 - 손등의 트래커 방향(손 자세)을 측정 내내 바꾸지 마세요. 팔 전체로 평행 이동합니다.
+  시작 자세보다 손이 {YAW_MAX_TURN_DEG:.0f}° 넘게 돌아가면 그 단계를 다시 측정합니다.
 - '앞'은 로봇 손이 앞으로(로봇이 바라보는 방향, base -X) 가길 원하는 방향,
   '오른쪽'은 로봇 손이 로봇의 오른쪽(base +Y)으로 가길 원하는 방향입니다.
-- 이동 거리 약 {dist:.0f} cm (최소 8 cm), 수평으로.""")
-    p0, r0 = s.still("1/4 시작 자세: 작업 자세로 손을 몸 앞 가슴 높이에 두고, 손바닥을 아래로 편 채 정지.")
-    pf, rf = s.still(f"2/4 손을 '앞'으로 {dist:.0f} cm 수평 이동한 뒤 정지.")
-    p1, r1 = s.still("3/4 시작 위치로 되돌아와 정지.")
-    pr, rr = s.still(f"4/4 손을 '오른쪽'으로 {dist:.0f} cm 수평 이동한 뒤 정지.")
-    for name, a, b in (("앞 이동", r0, rf), ("오른쪽 이동", r1, rr)):
-        ang = rotation_angle_deg(b @ a.T)
-        if ang > 10.0:
-            print(f"  ! {name} 중 손 자세가 {ang:.0f}° 바뀌었습니다 (방향 오차 원인). 필요하면 다시 하세요.")
-    res = estimate_yaw(pf - p0, pr - p1)
-    print(f"""
-결과: yaw {math.degrees(res.yaw_rad):+.1f}°
-  앞 이동 {res.forward_len_m * 100:.1f} cm (수직 성분 {res.forward_vertical_share * 100:.0f}%),
-  오른쪽 이동 {res.right_len_m * 100:.1f} cm (수직 성분 {res.right_vertical_share * 100:.0f}%)
-  두 방향 직교 오차 {res.ortho_err_deg:.1f}°, 적합 잔차 {res.residual_deg:.1f}°, 복귀 오차 {np.linalg.norm(p1 - p0) * 100:.1f} cm""")
-    calib = _load_or_new(args.config)
+- 이동 거리 약 {dist:.0f} cm (최소 8 cm), 수평으로.
+- 기준점: {'손목점 (저장된 pivot 오프셋 사용)' if used_wrist else '트래커 원점 (pivot 미실행: pivot 후 자동 재계산됨)'}""")
+    prompts = (
+        "1/4 시작 자세: 작업 자세로 손을 몸 앞 가슴 높이에 두고, 손바닥을 아래로 편 채 정지.",
+        f"2/4 손을 '앞'으로 {dist:.0f} cm 수평 이동한 뒤 정지.",
+        "3/4 시작 위치로 되돌아와 정지.",
+        f"4/4 손을 '오른쪽'으로 {dist:.0f} cm 수평 이동한 뒤 정지.",
+    )
+    captures: list[tuple[np.ndarray, np.ndarray]] = []
+    turns: list[float] = []
+    for i, prompt in enumerate(prompts):
+        while True:
+            p, r = s.still(prompt)
+            turn = 0.0 if not captures else rotation_angle_deg(r @ captures[0][1].T)
+            if turn <= YAW_MAX_TURN_DEG:
+                break
+            print(f"  ✗ 손 자세가 시작보다 {turn:.0f}° 돌아갔습니다 (허용 {YAW_MAX_TURN_DEG:.0f}°). "
+                  "손등을 시작 때와 같은 방향으로 맞추고 다시 합니다.")
+        if i:
+            print(f"    손 자세 변화 {turn:.0f}°")
+        captures.append((p, r))
+        turns.append(turn)
+    res, return_err = yaw_from_captures(captures, calib.t_th)
+    print("\n" + _yaw_report(res, return_err, used_wrist))
     calib.serial = s.serial or calib.serial
     calib.yaw_rad = res.yaw_rad
-    calib.quality["yaw"] = {
-        "forward_cm": round(res.forward_len_m * 100, 1), "right_cm": round(res.right_len_m * 100, 1),
-        "ortho_err_deg": round(res.ortho_err_deg, 2), "residual_deg": round(res.residual_deg, 2),
-        "return_err_cm": round(float(np.linalg.norm(p1 - p0)) * 100, 1),
-        "when": time.strftime("%Y-%m-%dT%H:%M:%S"),
-    }
+    calib.quality["yaw"] = _yaw_quality(res, return_err, captures, turns, used_wrist)
     print(f"saved -> {calib.save(args.config)}")
+
+
+def _recompute_yaw_with_wrist(calib: TrackerCalibration) -> None:
+    """After a pivot: redo the saved yaw captures with the wrist point."""
+    q = calib.quality.get("yaw", {})
+    raw = q.get("captures")
+    if not raw or len(raw) != 4:
+        return
+    captures = [(np.array(c["p"]), quat_to_matrix(np.array(c["q_xyzw"]))) for c in raw]
+    old = math.degrees(calib.yaw_rad)
+    try:
+        res, return_err = yaw_from_captures(captures, calib.t_th)
+    except CalibrationError as exc:
+        print(f"  ! 저장된 yaw 측정을 손목점으로 재계산하지 못했습니다 ({exc}). yaw 단계를 다시 하세요.")
+        return
+    calib.yaw_rad = res.yaw_rad
+    calib.quality["yaw"] = _yaw_quality(res, return_err, captures, q.get("hand_turn_deg", []), True)
+    print(f"\n저장된 yaw 측정을 손목점 기준으로 재계산: {old:+.1f}° → {math.degrees(res.yaw_rad):+.1f}°")
+    print(_yaw_report(res, return_err, True))
 
 
 def cmd_pivot(s: Session, args: argparse.Namespace) -> None:
@@ -179,6 +232,7 @@ def cmd_pivot(s: Session, args: argparse.Namespace) -> None:
     calib.quality["pivot"] = {"rms_mm": round(res.rms_m * 1000, 2), "span_deg": round(res.rotation_span_deg, 1),
                               "offset_cm": round(float(np.linalg.norm(res.t_th)) * 100, 1),
                               "when": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    _recompute_yaw_with_wrist(calib)
     print(f"saved -> {calib.save(args.config)}")
 
 
