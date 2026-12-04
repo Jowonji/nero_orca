@@ -28,6 +28,7 @@ from pathlib import Path
 
 import numpy as np
 
+from rawfile import create_new
 from tracker.calibration import (
     DEFAULT_CONFIG,
     MAX_PIVOT_RMS_M,
@@ -52,19 +53,19 @@ def save_raw(raw_dir: Path, step: str, windows: list[list[TrackerPose]]) -> Path
     rows = [(i, p) for i, w in enumerate(windows) for p in w]
     if not rows:
         return None
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    path = raw_dir / f"{step}_{time.strftime('%Y%m%d_%H%M%S')}.npz"
-    np.savez_compressed(
-        path,
-        window=np.array([i for i, _ in rows], dtype=np.int16),
-        timestamp_ns=np.array([p.timestamp_ns for _, p in rows], dtype=np.int64),
-        recv_ns=np.array([p.recv_ns for _, p in rows], dtype=np.int64),
-        position=np.array([p.position for _, p in rows]),
-        orientation_xyzw=np.array([p.orientation for _, p in rows]),
-        state=np.array([-1 if p.state is None else p.state for _, p in rows], dtype=np.int16),
-        tracking=np.array([int(p.tracking) for _, p in rows], dtype=np.int8),
-        valid_epoch=np.array([p.valid_epoch for _, p in rows], dtype=np.int32),
-    )
+    fh, path = create_new(raw_dir / f"{step}_{time.strftime('%Y%m%d_%H%M%S')}.npz")  # never overwrites
+    with fh:
+        np.savez_compressed(
+            fh,
+            window=np.array([i for i, _ in rows], dtype=np.int16),
+            timestamp_ns=np.array([p.timestamp_ns for _, p in rows], dtype=np.int64),
+            recv_ns=np.array([p.recv_ns for _, p in rows], dtype=np.int64),
+            position=np.array([p.position for _, p in rows]),
+            orientation_xyzw=np.array([p.orientation for _, p in rows]),
+            state=np.array([-1 if p.state is None else p.state for _, p in rows], dtype=np.int16),
+            tracking=np.array([int(p.tracking) for _, p in rows], dtype=np.int8),
+            valid_epoch=np.array([p.valid_epoch for _, p in rows], dtype=np.int32),
+        )
     return path
 
 

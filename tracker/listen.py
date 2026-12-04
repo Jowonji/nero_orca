@@ -34,6 +34,7 @@ from pathlib import Path
 
 import numpy as np
 
+from rawfile import create_new, require_new
 from tracker.stats import format_summary, summarize
 from tracker.vut_client import (
     DEFAULT_SOCKET,
@@ -138,12 +139,15 @@ def main() -> None:
     parser.add_argument("--socket", default=DEFAULT_SOCKET, help="tracker_server SDK socket")
     parser.add_argument("--seconds", type=float, default=10.0, help="run time; 0 = until Ctrl+C")
     parser.add_argument("--serial", default=None, help="only this tracker (serial number)")
-    parser.add_argument("--out", type=Path, default=None, help="save raw poses/statuses (.npz)")
+    parser.add_argument("--out", type=Path, default=None,
+                        help="save raw poses/statuses (.npz); an existing file is never overwritten")
     parser.add_argument("--gap-ms", type=float, default=50.0, help="dropout threshold for the summary")
     parser.add_argument("--quiet", action="store_true", help="no per-second lines")
     parser.add_argument("--diag-accept-state18", action="store_true",
                         help="diagnostics only: interpret raw state 18 as POSE (unconfirmed 0x10 flag)")
     args = parser.parse_args()
+    if args.out is not None:
+        args.out = require_new(args.out, ".npz")  # refuse a reused name before recording
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 
     rec = Recorder()
@@ -224,7 +228,6 @@ def main() -> None:
     print(f"client: {cli.counters()}  last_error={cli.last_error!r}")
 
     if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
         meta = {
             "socket": args.socket,
             "server_version": cli.server_version,
@@ -237,9 +240,13 @@ def main() -> None:
             "transitions": cli.transitions(),
             "argv": sys.argv,
         }
-        np.savez_compressed(args.out, **rec.arrays(chosen), **rec.status_arrays(),
-                            meta=np.array(json.dumps(meta)))
-        print(f"saved {len(rec.poses)} poses, {len(rec.statuses)} statuses -> {args.out}")
+        fh, path = create_new(args.out, ".npz")
+        with fh:
+            np.savez_compressed(fh, **rec.arrays(chosen), **rec.status_arrays(),
+                                meta=np.array(json.dumps(meta)))
+        if path != args.out:
+            print(f"note: {args.out} appeared during the run; saved under a new name")
+        print(f"saved {len(rec.poses)} poses, {len(rec.statuses)} statuses -> {path}")
 
 
 if __name__ == "__main__":

@@ -24,8 +24,9 @@ int main(int argc, char** argv)
     }
     const double seconds = (argc > 2) ? std::atof(argv[2]) : 10.0;
     const char* sock = (argc > 3) ? argv[3] : "/tmp/vut.sock";
-    std::FILE* out = std::fopen(argv[1], "w");
-    if (!out) { std::perror("fopen"); return 1; }
+    // "x": never overwrite a raw log (fails with EEXIST if the file is already there)
+    std::FILE* out = std::fopen(argv[1], "wx");
+    if (!out) { std::perror(argv[1]); return 1; }
     std::fprintf(out, "kind,device_id,timestamp_ns,recv_ns,px,py,pz,qx,qy,qz,qw,flags_or_state,serial_or_error\n");
 
     std::mutex mu;
