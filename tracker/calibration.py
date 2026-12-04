@@ -232,6 +232,7 @@ class TrackerCalibration:
     mount: str = ""  # free text, e.g. "back of right hand"
     created: str = ""
     quality: dict = field(default_factory=dict)
+    forearm: dict | None = None  # tracker.wrist_flex.ForearmCalibration.to_dict(), tracker mode wrist
 
     @property
     def r_bw(self) -> np.ndarray:
@@ -258,6 +259,7 @@ class TrackerCalibration:
             "neutral_quat_xyzw": [float(v) for v in matrix_to_quat(self.r_tn)],
             "translation_scale": float(self.translation_scale),
             "quality": self.quality,
+            **({"forearm": self.forearm} if self.forearm else {}),
         }
 
     @classmethod
@@ -273,6 +275,7 @@ class TrackerCalibration:
             mount=str(d.get("mount", "")),
             created=str(d.get("created", "")),
             quality=dict(d.get("quality", {})),
+            forearm=dict(d["forearm"]) if d.get("forearm") else None,
         )
 
     def save(self, path: str | Path = DEFAULT_CONFIG) -> Path:

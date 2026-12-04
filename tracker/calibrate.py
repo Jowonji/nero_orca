@@ -6,7 +6,7 @@ measures when you press Enter, so you control the timing. Results are merged int
 ``~/.config/nero_orca/tracker.yaml`` (outside the repository; ``--config`` to change).
 
     PY=../orca_teleop/.venv/bin/python
-    $PY -m tracker.calibrate pivot      # rotate the wrist about a fixed point → mount offset (do first)
+    $PY -m tracker.calibrate pivot      # palm fixed, forearm rotates about the wrist → mount offset (do first)
     $PY -m tracker.calibrate yaw        # X/Y line moves of the wrist point → heading of the map vs the robot
     $PY -m tracker.calibrate neutral    # hand in the neutral pose → stored for diagnostics
     $PY -m tracker.calibrate check      # live wrist motion in robot axes (forward = -X, right = +Y, up = +Z)
@@ -176,7 +176,7 @@ def cmd_yaw(s: Session, args: argparse.Namespace) -> None:
     used_wrist = bool(np.linalg.norm(calib.t_th) > 0)
     print(f"""
 [Yaw 캘리브레이션] 로봇 기준 X/Y 방향을 트래커 맵에 맞춥니다.
-- 손등의 트래커 방향(손 자세)을 측정 내내 바꾸지 마세요. 팔 전체로 평행 이동합니다.
+- 트래커를 찬 팔의 방향(전완·손 자세)을 측정 내내 바꾸지 마세요. 팔 전체로 평행 이동합니다.
   시작 자세보다 손이 {YAW_MAX_TURN_DEG:.0f}° 넘게 돌아가면 그 단계를 다시 측정합니다.
 - '앞'은 로봇 손이 앞으로(로봇이 바라보는 방향, base -X) 가길 원하는 방향,
   '오른쪽'은 로봇 손이 로봇의 오른쪽(base +Y)으로 가길 원하는 방향입니다.
@@ -219,6 +219,9 @@ def _recompute_yaw_with_wrist(calib: TrackerCalibration) -> None:
     raw = q.get("captures")
     if not raw or len(raw) != 4:
         return
+    if q.get("captures_stale"):  # taken with an earlier mount: the new offset does not apply to them
+        print("  (저장된 yaw 측정은 이전 장착 기준이라 재계산하지 않습니다. yaw 값은 장착과 무관하므로 그대로 사용합니다.)")
+        return
     captures = [(np.array(c["p"]), quat_to_matrix(np.array(c["q_xyzw"]))) for c in raw]
     old = math.degrees(calib.yaw_rad)
     try:
@@ -236,8 +239,10 @@ def cmd_pivot(s: Session, args: argparse.Namespace) -> None:
     secs = args.seconds
     print(f"""
 [손목 오프셋(pivot) 캘리브레이션] 트래커에서 손목 중심까지의 거리를 구합니다.
-- 트래커를 찬 팔의 전완(팔뚝)을 책상 모서리에 올려 고정하고, 손목 관절만 움직입니다. 팔뚝은 움직이지 마세요.
-- Enter 후 {secs:.0f}초 동안: 손목을 위아래로 크게(±40° 이상), 좌우로(±20° 이상), 원 그리기 순으로 천천히 반복합니다.""")
+- 트래커는 원위 전완(손목 근처 팔뚝)에 찬 상태입니다. 손바닥을 책상에 평평하게 붙여 고정하고,
+  손은 움직이지 말고 팔뚝만 손목 중심으로 돌립니다.
+- Enter 후 {secs:.0f}초 동안: 팔꿈치를 천천히 들었다 내리기(약 30° 이상) 2회, 팔꿈치를 좌우로 쓸기(±20°) 2회를 반복합니다.
+  손바닥이 책상에서 떨어지거나 미끄러지면 다시 합니다.""")
     while True:
         input("\n준비되면 Enter (바로 손목을 움직이기 시작) ")
         try:
