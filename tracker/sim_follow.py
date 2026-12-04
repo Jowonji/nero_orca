@@ -50,7 +50,13 @@ from rawfile import create_new, require_new
 from tracker.arm_source import TrackerArmSource, check_state18_policy
 from tracker.calibration import DEFAULT_CONFIG, TrackerCalibration, quat_to_matrix
 from tracker.vut_client import DEFAULT_SOCKET, VutClient, state_label
-from tracker.wrist_flex import ForearmCalibration, WristFlexEstimator, hand_sin_elevation
+from tracker.wrist_flex import (
+    ORCA_WRIST_LIMITS_DEG,
+    POSITION_FIRST_WRIST,
+    ForearmCalibration,
+    WristFlexEstimator,
+    hand_sin_elevation,
+)
 
 NERO_OUTPUT = "sim"  # fixed: this script never drives hardware
 ORCA_OUTPUT = "sim"
@@ -157,6 +163,19 @@ class KeyCommands:
             termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
+def wrist_options(args, mode: str) -> dict:
+    """Orca wrist shaping: position-first uses POSITION_FIRST_WRIST, other modes the plain mapping;
+    explicit --wrist-* flags win."""
+    base = dict(POSITION_FIRST_WRIST) if mode == "position-first" else {
+        "gain": 1.0, "deadband_deg": 0.0, "max_flex_deg": ORCA_WRIST_LIMITS_DEG[1]}
+    for key, val in (("gain", args.wrist_gain), ("deadband_deg", args.wrist_deadband),
+                     ("max_flex_deg", args.wrist_max_flex)):
+        if val is not None:
+            base[key] = float(val)
+    base["max_flex_deg"] = min(base["max_flex_deg"], ORCA_WRIST_LIMITS_DEG[1])
+    return base
+
+
 def arm_options(args, parser) -> tuple[str, dict]:
     """(mode label, extra NeroArmIK options) from the CLI."""
     shaped = (args.rot_gain is not None or args.rot_axes is not None or args.rot_deadband is not None
@@ -198,7 +217,7 @@ class TickLog:
         self.rows: dict[str, list] = {k: [] for k in (
             "t", "tracker_valid", "epoch", "holding", "wrist_base", "target", "rot_target", "ee_pos", "ee_rot",
             "ee_pos_cmd", "ee_rot_cmd",
-            "q_cmd", "q_sim", "orca_wrist_cmd", "orca_wrist_sim", "flex_sensitivity", "flex_holding",
+            "q_cmd", "q_sim", "orca_wrist_cmd", "orca_wrist_sim", "flex_sensitivity", "flex_holding", "flex_raw", "forearm_elev",
             "rot_input", "clutch_engaged", "homing", "reach_limited", "wall", "object_pos", "hand_cmd")}
 
     def __init__(self, command_pose: CommandPose) -> None:
@@ -227,6 +246,8 @@ class TickLog:
                 "orca_wrist_sim": math.degrees(float(data.qpos[adr])) if adr is not None else np.nan,
                 "flex_sensitivity": np.nan if wrist is None else wrist.est.sensitivity,
                 "flex_holding": True if wrist is None else wrist.est.holding,
+                "flex_raw": np.nan if wrist is None else wrist.est.raw_deg,
+                "forearm_elev": np.nan if wrist is None else wrist.est.forearm_elev_deg,
                 "rot_input": ik.rotation_input.copy(), "clutch_engaged": ik.clutch_engaged, "homing": ik.homing,
                 "reach_limited": ik.reach_limited, "wall": walls(ik),
                 "object_pos": (np.array(data.xpos[self._object], dtype=np.float64) if self._object is not None
@@ -267,7 +288,12 @@ def main() -> None:
     parser.add_argument("--rokoko", action="store_true", help="Orca fingers + wrist from the Rokoko glove")
     parser.add_argument("--rokoko-port", type=int, default=None)
     parser.add_argument("--urdf-path", default=_default_urdf(), help="Orca hand URDF for retargeting")
-    parser.add_argument("--wrist-gain", type=float, default=1.0, help="Orca wrist deg per deg of glove flexion")
+    parser.add_argument("--wrist-gain", type=float, default=None,
+                        help="Orca wrist deg per deg of glove flexion (default 1; position-first 0.6)")
+    parser.add_argument("--wrist-deadband", type=float, default=None,
+                        help="glove flexion (deg) around neutral that leaves the Orca wrist at 0 (default 0; position-first 10)")
+    parser.add_argument("--wrist-max-flex", type=float, default=None,
+                        help="Orca wrist flexion cap, deg (default model limit 35; position-first 20)")
     parser.add_argument("--control-hz", type=float, default=15.0)
     parser.add_argument("--seconds", type=float, default=0.0, help="stop after this long (0 = Ctrl+C)")
     parser.add_argument("--log", type=Path, default=None, help="per-tick record (.npz); never overwrites")
@@ -280,6 +306,7 @@ def main() -> None:
     if args.log is not None:
         args.log = require_new(args.log, ".npz")
     mode, ik_options = arm_options(args, parser)
+    wrist_opts = wrist_options(args, mode)
     calib = TrackerCalibration.load(args.config)
     if args.rokoko:
         if args.urdf_path is None:
@@ -303,6 +330,9 @@ def main() -> None:
     ik_info = sink._arm_ik
     print(f"arm mode {mode}: workspace lo {np.round(ik_info._clamp_lo * 100, 1)} hi {np.round(ik_info._clamp_hi * 100, 1)} cm,"
           f" rotation {ik_info._rotation}", flush=True)
+    if args.rokoko:
+        print(f"orca wrist: gain {wrist_opts['gain']}, deadband {wrist_opts['deadband_deg']} deg,"
+              f" flexion cap {wrist_opts['max_flex_deg']} deg", flush=True)
 
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
@@ -323,7 +353,9 @@ def main() -> None:
         # same settings as teleop.py --source rokoko (rokoko.worker.run_rokoko defaults)
         retargeter = RokokoHandRetargeter(getattr(sink, "retarget_model_path", None), args.urdf_path,
                                           smoothing=0.8, max_step_deg=30.0)
-        estimator = WristFlexEstimator(ForearmCalibration.from_dict(calib.forearm), gain=args.wrist_gain)
+        estimator = WristFlexEstimator(ForearmCalibration.from_dict(calib.forearm), gain=wrist_opts["gain"],
+                                       deadband_deg=wrist_opts["deadband_deg"],
+                                       limits_deg=(ORCA_WRIST_LIMITS_DEG[0], wrist_opts["max_flex_deg"]))
         wrist = OrcaWristFromGlove(cli, calib.serial or None, estimator, sink)
         # No pitch/pose hooks: the glove must never write into the arm input in tracker mode.
         threading.Thread(target=rokoko_worker, args=(receiver, retargeter, actions, stop),
@@ -402,7 +434,7 @@ def main() -> None:
                     "rotation": dataclasses.asdict(ik_info._rotation),
                     "workspace_lo": ik_info._clamp_lo.tolist(), "workspace_hi": ik_info._clamp_hi.tolist(),
                     "hand_home": args.hand_home or ("down45" if mode == "position-first" else None), "scene": args.scene,
-                    "rokoko": args.rokoko, "wrist_gain": args.wrist_gain, "control_hz": args.control_hz,
+                    "rokoko": args.rokoko, "wrist_gain": wrist_opts["gain"], "wrist": wrist_opts, "control_hz": args.control_hz,
                     "calibration": calib.to_dict()}
             print(f"log -> {log.save(args.log, meta)}")
 

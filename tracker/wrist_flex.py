@@ -32,6 +32,12 @@ UP_W = np.array([0.0, 1.0, 0.0])  # OpenVR world up; Rokoko's world is y-up as w
 ORCA_WRIST_LIMITS_DEG = (-65.0, 35.0)  # model range; + = flexion (fingers toward the palm)
 DEFAULT_MIN_SENSITIVITY = 0.5  # ≈ forearm roll beyond 60° → hold
 DEFAULT_MAX_SPEED_DEG = 120.0  # deg/s of Orca wrist command
+# Position-first (arm hand pitch fixed 45 deg down): the arm already points the hand at the table, so
+# the operator's own grasp/lift flexion (p2_mvp_pick_02: median 26 deg, 14 % pinned at the +35 limit
+# while carrying) stacked on top to 70-80 deg below horizontal. A soft deadband keeps a relaxed
+# wrist (+-10 deg of drift) at the Orca neutral; beyond it 0.6 deg per deg, flexion capped at +20
+# (hand at most 65 deg down).
+POSITION_FIRST_WRIST = {"gain": 0.6, "deadband_deg": 10.0, "max_flex_deg": 20.0}
 
 
 @dataclass
@@ -124,15 +130,19 @@ class WristFlexEstimator:
     def __init__(self, calibration: ForearmCalibration, gain: float = 1.0,
                  min_sensitivity: float = DEFAULT_MIN_SENSITIVITY,
                  max_speed_deg: float = DEFAULT_MAX_SPEED_DEG,
-                 limits_deg: tuple[float, float] = ORCA_WRIST_LIMITS_DEG) -> None:
+                 limits_deg: tuple[float, float] = ORCA_WRIST_LIMITS_DEG,
+                 deadband_deg: float = 0.0) -> None:
         self.cal = calibration
         self.gain = float(gain)
+        self.deadband_deg = float(deadband_deg)  # soft: |flexion| - deadband, continuous at the edge
         self.min_sensitivity = float(min_sensitivity)
         self.max_speed_deg = float(max_speed_deg)
         self.limits_deg = (float(limits_deg[0]), float(limits_deg[1]))
         self._theta = 0.0  # raw extension estimate (rad), continuity reference
         self.command_deg: float | None = None
         self.sensitivity = 0.0
+        self.raw_deg = math.nan  # glove flexion vs neutral before deadband/gain (+ = flexion)
+        self.forearm_elev_deg = math.nan  # tracker forearm axis above horizontal
         self.holding = True
         self.counts = {"updates": 0, "held_input": 0, "held_unobservable": 0}
 
@@ -148,11 +158,16 @@ class WristFlexEstimator:
         n_y = float((r @ self.cal.dorsal_t) @ UP_W)
         theta, sens = solve_flexion(a_y, n_y, sin_elev, self._theta)
         self.sensitivity = sens
+        self.forearm_elev_deg = math.degrees(math.asin(max(-1.0, min(1.0, a_y))))
         if sens < self.min_sensitivity:
             return None
         self._theta = theta
         extension = theta - self.cal.theta0_rad
-        return -math.degrees(self.gain * extension)  # Orca + = flexion
+        self.raw_deg = -math.degrees(extension)
+        if self.deadband_deg <= 0.0:
+            return -math.degrees(self.gain * extension)  # Orca + = flexion
+        excess = max(abs(self.raw_deg) - self.deadband_deg, 0.0)
+        return math.copysign(self.gain * excess, self.raw_deg)
 
     def update(self, r_wt: np.ndarray | None, sin_elev: float | None, dt: float) -> float | None:
         self.counts["updates"] += 1

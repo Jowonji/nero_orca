@@ -85,6 +85,17 @@ class WristFlexTest(unittest.TestCase):
         r, s = sample(35.5)
         self.assertAlmostEqual(est2.update(r, s, 0.1), -20.0, places=6)
 
+    def test_soft_deadband_and_flexion_cap(self) -> None:
+        est = WristFlexEstimator(CAL, gain=0.6, deadband_deg=10.0, max_speed_deg=1e9, limits_deg=(-65.0, 20.0))
+        for theta, want in ((-8.0, 0.0), (8.0, 0.0), (-10.0, 0.0), (-30.0, 12.0), (25.0, -9.0)):
+            est._theta = math.radians(theta * 0.7)
+            r, s = sample(theta)
+            self.assertAlmostEqual(est.target_deg(r, s), want, places=6, msg=theta)
+            self.assertAlmostEqual(est.raw_deg, -theta, places=6)
+        self.assertAlmostEqual(est.forearm_elev_deg, 0.0, places=6)  # level forearm
+        r, s = sample(-50.0)  # strong flexion: 0.6 * 40 = 24 → capped at +20
+        self.assertAlmostEqual(est.update(r, s, 0.1), 20.0, places=6)
+
     def test_missing_input_holds_and_none_before_first_estimate(self) -> None:
         est = WristFlexEstimator(CAL, max_speed_deg=1e9)
         self.assertIsNone(est.update(None, 0.1, 0.1))
@@ -174,6 +185,20 @@ class OrcaWristFromGloveTest(unittest.TestCase):
         self.assertAlmostEqual(sink.wrist[-1], -20.0, places=4)
         self.assertTrue(hook.est.holding)
         self.assertTrue(all(req == "position" and ser == "S" for ser, req in cli.calls))
+
+
+class WristOptionsTest(unittest.TestCase):
+    def test_position_first_defaults_and_overrides(self) -> None:
+        import argparse
+
+        from tracker.sim_follow import wrist_options
+        from tracker.wrist_flex import POSITION_FIRST_WRIST
+
+        ns = lambda **kw: argparse.Namespace(**{"wrist_gain": None, "wrist_deadband": None, "wrist_max_flex": None, **kw})  # noqa: E731
+        self.assertEqual(wrist_options(ns(), "position-first"), POSITION_FIRST_WRIST)
+        self.assertEqual(wrist_options(ns(), "6dof"), {"gain": 1.0, "deadband_deg": 0.0, "max_flex_deg": 35.0})
+        self.assertEqual(wrist_options(ns(wrist_gain=1.0, wrist_max_flex=50.0), "position-first"),
+                         {"gain": 1.0, "deadband_deg": 10.0, "max_flex_deg": 35.0})
 
 
 if __name__ == "__main__":
