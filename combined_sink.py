@@ -184,6 +184,7 @@ class CombinedNeroOrcaSink(RecordableSink):
         self._pick_pitch_deg = None if pick_pitch_deg is None else float(pick_pitch_deg)
         self._track_orientation = bool(track_orientation)
         self._ik_target = str(ik_target)
+        self._orca_wrist_override: float | None = None
         self._home_q = np.array(REST_QPOS, dtype=np.float64)
         if nero_output != "sim" and nero_device is None:
             nero_device = PyAgxNero(channel=nero_can)
@@ -469,8 +470,17 @@ class CombinedNeroOrcaSink(RecordableSink):
         return OrcaJointPositions(positions)
 
     def _wrist_deg(self) -> float:
-        """Orca wrist command (deg): the arm IK's teleop wrist in pick mode, else 0."""
+        """Orca wrist command (deg): ``set_orca_wrist``'s value when set (tracker mode), else the
+        arm IK's teleop wrist in pick mode, else 0."""
+        override = self._orca_wrist_override
+        if override is not None:
+            return override
         return self._arm_ik.wrist_deg if self._arm_ik is not None else 0.0
+
+    def set_orca_wrist(self, deg: float | None) -> None:
+        """Drive the Orca wrist directly (deg, e.g. glove hand vs tracker forearm); ``None``
+        returns it to the default (pick-mode tilt or 0). The caller clamps and rate-limits."""
+        self._orca_wrist_override = None if deg is None else float(deg)
 
     def update_wrist_position(self, landmarks: object) -> None:
         self._wrist_positions.update_from_landmarks(landmarks)

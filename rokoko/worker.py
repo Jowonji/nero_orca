@@ -37,6 +37,7 @@ def rokoko_worker(
     max_hz: float = 30.0,
     pitch_hook: Callable[[float], None] | None = None,
     pose_hook: Callable[[object, float | None, object], None] | None = None,
+    positions_hook: Callable[[object], None] | None = None,
 ) -> None:
     """Poll the newest glove frame, retarget, and enqueue the hand command at ``max_hz``.
 
@@ -45,6 +46,8 @@ def rokoko_worker(
     ``pose_hook`` (the sink's ``update_hand_pose``) instead receives the glove's estimated
     wrist position in the camera convention, the tilt and the hand's 3x3 world orientation
     (IMU-based, for the 6-DoF arm mode), so the arm follows it too.
+    ``positions_hook`` receives the raw (21, 3) Rokoko positions of every frame (tracker mode: the
+    Orca wrist from the glove hand vs the tracker forearm); it never feeds the arm.
     """
     period = 1.0 / max_hz
     n_cmd = 0
@@ -56,6 +59,11 @@ def rokoko_worker(
             frame = receiver.latest()
             pos = frame_to_positions(frame) if frame is not None else None
             if pos is not None:
+                if positions_hook is not None:
+                    try:
+                        positions_hook(pos)
+                    except Exception:
+                        logger.debug("positions_hook failed", exc_info=True)
                 if pose_hook is not None:
                     xyz = wrist_camera_xyz(pos)
                     if xyz is not None:

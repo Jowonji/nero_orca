@@ -136,5 +136,45 @@ class WristFlexTest(unittest.TestCase):
         self.assertEqual(cal.yaw_rad, 0.5)
 
 
+class OrcaWristFromGloveTest(unittest.TestCase):
+    """sim_follow's glove hook: tracker POSE + glove frame → sink wrist; anything invalid → hold."""
+
+    class Client:
+        def __init__(self) -> None:
+            self.pose = None
+            self.calls = []
+
+        def latest_valid(self, serial=None, require="position", **_):
+            self.calls.append((serial, require))
+            return self.pose
+
+    class Sink:
+        def __init__(self) -> None:
+            self.wrist = []
+
+        def set_orca_wrist(self, deg) -> None:
+            self.wrist.append(deg)
+
+    def test_forwards_estimates_and_holds_without_a_valid_tracker_pose(self) -> None:
+        from tracker.calibration import matrix_to_quat
+        from tracker.sim_follow import OrcaWristFromGlove
+
+        cli, sink = self.Client(), self.Sink()
+        hook = OrcaWristFromGlove(cli, "S", WristFlexEstimator(CAL, max_speed_deg=1e9), sink)
+        r, s = sample(20.0)
+        pos = np.zeros((21, 3))
+        pos[9] = [math.sqrt(1 - s * s), s, 0.0]
+        hook(pos)  # tracker not valid yet: nothing sent
+        self.assertEqual(sink.wrist, [])
+        cli.pose = type("P", (), {"orientation": matrix_to_quat(r)})()
+        hook(pos)
+        self.assertAlmostEqual(sink.wrist[-1], -20.0, places=4)
+        cli.pose = None  # tracking lost / rotation only: the estimator holds the last command
+        hook(pos)
+        self.assertAlmostEqual(sink.wrist[-1], -20.0, places=4)
+        self.assertTrue(hook.est.holding)
+        self.assertTrue(all(req == "position" and ser == "S" for ser, req in cli.calls))
+
+
 if __name__ == "__main__":
     unittest.main()
