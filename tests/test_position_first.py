@@ -54,6 +54,7 @@ class Base(unittest.TestCase):
         self.r0 = rot("z", 10) @ np.array([[0, 0, 1.0], [0, 1, 0], [-1, 0, 0]])  # arbitrary mount
 
     def make(self, **kw) -> NeroArmIK:
+        kw.setdefault("home", "level")  # most cases below were measured on the level home
         opts = position_first_options(**kw)
         ik = NeroArmIK(self.model, ik_target="wrist_axis", **opts)
         ik.capture_rest_ee(self.data)
@@ -105,6 +106,8 @@ class RotationShapingTest(Base):
             NeroArmIK(self.model, reach_guard=True)
         with self.assertRaises(ValueError):
             position_first_options("sideways")
+        with self.assertRaises(ValueError):  # the table guard is a reach-guard condition
+            NeroArmIK(self.model, track_orientation=True, table=arm_ik.TableGuard())
 
     def test_hand_axes_follow_the_home(self) -> None:
         level = self.make()
@@ -167,28 +170,59 @@ class WorkspaceReachTest(Base):
         with self.assertRaises(ValueError):
             NeroArmIK(self.model, track_orientation=True, workspace=((0.05, -0.1, -0.1), (0.1, 0.1, 0.1)))
 
-    def test_hand_stays_above_the_table_at_the_box_floor(self) -> None:
-        """Workspace floor + worst Orca wrist / finger pose keeps the hand >= 1.5 cm over z = 0."""
-        for name, preset in HAND_HOMES.items():
+    def lows(self, ik, q=None, data=None):
+        d = self.mujoco.MjData(self.model)
+        d.qpos[:] = (self.data if data is None else data).qpos
+        d.qpos[:7] = ik._q if q is None else q
+        self.mujoco.mj_kinematics(self.model, d)
+        return ik._table_lows(d)
+
+    def test_table_guard_stops_the_arm_and_lets_fingers_touch(self) -> None:
+        """Driving far below the table: protected parts keep the clearance, finger segments stop
+        within finger_clearance; down45 brings the fingertips onto the table."""
+        guard = arm_ik.TableGuard()
+        finger_low = {}
+        for name in HAND_HOMES:
             ik = self.make(home=name)
             self.drive(ik, 0.5, self.p0)
-            self.drive(ik, 4.0, self.p0 + [0.0, 0.0, -0.5])  # far below the floor: clamped
-            self.assertAlmostEqual(ik._target[2] - ik._rest_ee[2], preset.workspace_lo[2], places=6)
-            d = self.mujoco.MjData(self.model)
-            d.qpos[:7] = ik._q
-            wadr = ik._wrist_adr
-            lowest = np.inf
-            hand = {b for b in range(self.model.nbody) if "orca" in (self.model.body(b).name or "")}
-            geoms = [g for g in range(self.model.ngeom) if self.model.geom_bodyid[g] in hand]
-            corners = np.array([[a, b, c] for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)], dtype=float)
-            for wrist in (-65.0, 0.0, 35.0):
-                d.qpos[wadr] = math.radians(wrist)
-                self.mujoco.mj_kinematics(self.model, d)
-                for g in geoms:
-                    box = self.model.geom_aabb[g]
-                    pts = d.geom_xpos[g] + (corners * box[3:] + box[:3]) @ d.geom_xmat[g].reshape(3, 3).T
-                    lowest = min(lowest, float(pts[:, 2].min()))
-            self.assertGreater(lowest, 0.015, name)
+            self.drive(ik, 6.0, self.p0 + [0.0, 0.0, -0.5])
+            self.assertTrue(ik.reach_limited, name)
+            low_p, low_f = self.lows(ik)
+            self.assertGreaterEqual(low_p, guard.z + guard.clearance - 1e-6, name)
+            self.assertGreaterEqual(low_f, guard.z + guard.finger_clearance - 1e-6, name)
+            finger_low[name] = low_f
+        self.assertLess(finger_low["down45"], 0.0)  # fingers reach the table (touch allowed)
+
+    def test_table_guard_follows_the_live_hand_and_the_actual_arm(self) -> None:
+        """Curled fingers (live Orca state) let the arm go lower; an arm hanging below its command
+        (sim sag / tracking error) stops it higher."""
+        def floor(setup) -> float:
+            ik = self.make(home="down45")
+            setup(ik)
+            self.drive(ik, 0.5, self.p0)
+            self.drive(ik, 6.0, self.p0 + [0.0, 0.0, -0.5])
+            return float(ik._target[2])
+        def curl(ik) -> None:
+            for f in "imrp":
+                for j, deg in (("mcp", 90.0), ("pip", 90.0)):
+                    jid = self.mujoco.mj_name2id(self.model, self.mujoco.mjtObj.mjOBJ_JOINT, f"orca_right_{f}-{j}")
+                    self.data.qpos[self.model.jnt_qposadr[jid]] = math.radians(deg)
+        open_z = floor(lambda ik: None)
+        self.setUp()
+        curled_z = floor(curl)
+        self.assertLess(curled_z, open_z - 0.01)
+        self.setUp()
+        orig = NeroArmIK._ik_guarded
+        def sagging(ik_self, data, goal, dt):  # the "actual" arm hangs 3 deg lower at J2
+            saved = data.qpos[:7].copy()
+            data.qpos[:7] = ik_self._q + np.array([0.0, math.radians(3.0), 0, 0, 0, 0, 0])
+            try:
+                return orig(ik_self, data, goal, dt)
+            finally:
+                data.qpos[:7] = saved
+        with mock.patch.object(NeroArmIK, "_ik_guarded", sagging):
+            sag_z = floor(lambda ik: None)
+        self.assertGreater(sag_z, open_z + 0.005)
 
     def test_unreachable_goal_stops_at_the_edge_without_losing_orientation(self) -> None:
         ik = self.make()
@@ -313,7 +347,7 @@ class OrcaWristIndependenceTest(Base):
         j = self.mujoco.mj_name2id(self.model, self.mujoco.mjtObj.mjOBJ_JOINT, arm_ik.ORCA_WRIST_JOINT)
         adr = int(self.model.jnt_qposadr[j])
         still = self.make()
-        moved = NeroArmIK(self.model, ik_target="wrist_axis", **position_first_options())
+        moved = NeroArmIK(self.model, ik_target="wrist_axis", **position_first_options("level"))
         data_moved = self.mujoco.MjData(self.model)
         moved.capture_rest_ee(data_moved)
         moved.robot_frame_hold_s = 0.0
@@ -355,7 +389,8 @@ class SimFollowCliTest(unittest.TestCase):
         self.assertEqual(mode, "position-first")
         self.assertEqual(opts["rotation"], RotationShaping(gain=0.0))
         self.assertTrue(opts["reach_guard"] and opts["track_orientation"])
-        self.assertEqual(opts["pick_pitch_deg"], 90.0)
+        self.assertEqual(opts["pick_pitch_deg"], 135.0)  # down45 is the default home
+        self.assertEqual(opts["table"], arm_ik.TableGuard())
         _, opts = self.parse("--position-first", "--rot-gain", "0.5", "--rot-axes", "roll", "--rot-deadband", "5",
                              "--rot-max-speed", "60", "--workspace", "-5", "10", "-20", "20", "-5", "15")
         self.assertEqual(opts["rotation"], RotationShaping(0.5, ("roll",), 5.0, 60.0))
@@ -383,6 +418,34 @@ class SimFollowCliTest(unittest.TestCase):
                 keys.handle(k)
         self.assertEqual(calls, [("clutch", False), ("recenter",), ("clutch", True), ("clutch", True), ("home",)])
         self.assertTrue(keys.clutch_engaged)
+
+
+class PickSceneTest(unittest.TestCase):
+    """--scene pick: the cube is a free body after the arm's joints, reset puts it back at rest."""
+
+    def test_scene_layout_and_object_reset(self) -> None:
+        import mujoco
+
+        from combined_sink import SCENES, CombinedNeroOrcaSink
+
+        sink = CombinedNeroOrcaSink(control_hz=15, show_viewer=False, ik_target="wrist_axis",
+                                    arm_ik_options=position_first_options(), scene_xml=SCENES["pick"])
+        sink.connect()
+        try:
+            m, d = sink._model, sink._data
+            self.assertEqual([m.joint(j).name for j in range(7)], [f"joint{i}" for i in range(1, 8)])
+            free = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "pick_cube_free")
+            qa, va = int(m.jnt_qposadr[free]), int(m.jnt_dofadr[free])
+            self.assertGreaterEqual(qa, 24)
+            self.assertAlmostEqual(float(m.body("pick_cube").mass[0]), 0.06)
+            with sink._lock:
+                d.qpos[qa:qa + 3] += [0.1, -0.2, 0.3]
+                d.qvel[va:va + 6] = 1.0
+            sink.reset_scene_objects()
+            np.testing.assert_allclose(d.qpos[qa:qa + 7], m.qpos0[qa:qa + 7])
+            np.testing.assert_array_equal(d.qvel[va:va + 6], 0.0)
+        finally:
+            sink.close()
 
 
 if __name__ == "__main__":

@@ -196,13 +196,35 @@ class HandHome:
 # Fingers 45 deg down (pitch 135, offline reach grid only): fixed-orientation reach covers x -5..+10,
 #   y +-25 cm for z -10..+5 and narrows forward above that; the hand hangs up to 18.2 cm below the
 #   wrist axis, so z >= -3 cm. Not yet used in MuJoCo teleop.
+# 2026-12-04 (MVP): the z floors now come from the live TableGuard, not from a worst-case hand pose
+# (M1b: the old -9 cm level floor kept the fingertips 13 cm over the table). Reach study with the
+# table guard: level fingertips stop 5.2 cm up (the thumb touches first); 45 deg down reaches
+# 1.7 cm at fingertip radius 0.47-0.76 m, so down45 is the position-first default.
 HAND_HOMES: dict[str, HandHome] = {
-    "level": HandHome("level", 90.0, (-0.10, -0.25, -0.09), (0.10, 0.25, 0.20), validated=False),
-    "down45": HandHome("down45", 135.0, (-0.05, -0.25, -0.03), (0.10, 0.25, 0.10), validated=False),
+    "level": HandHome("level", 90.0, (-0.10, -0.25, -0.25), (0.10, 0.25, 0.20), validated=False),
+    "down45": HandHome("down45", 135.0, (-0.12, -0.25, -0.25), (0.15, 0.25, 0.10), validated=False),
 }
 
-def position_first_options(home: str = "level", rotation: RotationShaping | None = None,
-                           workspace: tuple | None = None) -> dict:
+@dataclass(frozen=True)
+class TableGuard:
+    """Arm steps may not bring the robot below a table plane (reach guard condition). Finger
+    segments (proximal + distal) may touch it, so grasping on the table works by contact; the arm
+    links, the hand structure and the palm keep ``clearance``. The live Orca joint state (glove
+    wrist and fingers) is used, so curled fingers or a raised wrist let the arm go lower. A pose
+    already below the line may still move as long as it does not go lower (the hand's own motion
+    can put fingers there). Sim contact policy: hardware needs its own (stricter) review."""
+
+    z: float = 0.0  # m, table top in the base frame (robot base plane)
+    clearance: float = 0.01  # arm links, palm, hand structure
+    finger_clearance: float = -0.005  # finger segments: touching allowed, pressing in is not
+
+
+# Body-name parts treated as finger segments by the table guard (Orca v2 model).
+FINGER_BODY_TAGS = ("-PP_", "FingerTip", "T-DP_")
+
+
+def position_first_options(home: str = "down45", rotation: RotationShaping | None = None,
+                           workspace: tuple | None = None, table: TableGuard | None = None) -> dict:
     """NeroArmIK keyword arguments for position-first (use with ik_target="wrist_axis")."""
     if home not in HAND_HOMES:
         raise ValueError(f"hand home must be one of {sorted(HAND_HOMES)}, got {home!r}")
@@ -213,6 +235,7 @@ def position_first_options(home: str = "level", rotation: RotationShaping | None
         "rotation": rotation if rotation is not None else RotationShaping(gain=0.0),
         "workspace": workspace if workspace is not None else (preset.workspace_lo, preset.workspace_hi),
         "reach_guard": True,
+        "table": table if table is not None else TableGuard(),
         "max_ee_speed": POSITION_FIRST_MAX_EE_SPEED,
         "max_joint_speed": POSITION_FIRST_MAX_JOINT_SPEED,
     }
@@ -459,6 +482,7 @@ class NeroArmIK:
         rotation: RotationShaping | None = None,
         workspace: tuple[np.ndarray, np.ndarray] | None = None,
         reach_guard: bool = False,
+        table: TableGuard | None = None,
         max_ee_speed: float | None = None,
         max_joint_speed: float | None = None,
     ) -> None:
@@ -489,6 +513,8 @@ class NeroArmIK:
             raise ValueError("rotation shaping needs the 6-DoF solver (track_orientation)")
         if reach_guard and not track_orientation:
             raise ValueError("reach_guard checks the 6-DoF solution (track_orientation)")
+        if table is not None and not reach_guard:
+            raise ValueError("the table guard is a reach_guard condition")
         if pick_place and (workspace is not None or max_ee_speed is not None or max_joint_speed is not None):
             raise ValueError("pick_place has its own box and speed limits")
         self._model = model
@@ -548,6 +574,11 @@ class NeroArmIK:
         else:
             self._rest_q = np.array(REST_QPOS, dtype=np.float64)
         self._fk_data = mujoco.MjData(model)
+        self._table = table
+        self._table_now = (math.inf, math.inf)
+        self._table_offset = (0.0, 0.0)
+        if table is not None:
+            self._table_geoms = self._table_geom_sets()
         self.reach_limited = False  # the last solve pulled the target back to the reachable edge
         self._clutch_open = False
         self._homing = False
@@ -626,6 +657,49 @@ class NeroArmIK:
         mujoco.mj_kinematics(self._model, data)
         rot = np.array(data.xmat[self._ee], dtype=np.float64).reshape(3, 3)
         return rot.T @ np.array([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]).T
+
+    def _table_geom_sets(self) -> tuple[list[int], list[int]]:
+        """(protected geoms, finger geoms) under the arm's first moving link; parts that already sit
+        below the clearance at home (the base) are left out."""
+        import mujoco
+
+        m = self._model
+        root = int(m.jnt_bodyid[0])  # body of joint1
+        def under(b: int) -> bool:
+            while b > 0:
+                if b == root:
+                    return True
+                b = int(m.body_parentid[b])
+            return False
+        protected, fingers = [], []
+        for g in range(m.ngeom):
+            b = int(m.geom_bodyid[g])
+            if not under(b):
+                continue
+            name = m.body(b).name
+            (fingers if any(tag in name for tag in FINGER_BODY_TAGS) else protected).append(g)
+        d = mujoco.MjData(m)
+        d.qpos[:7] = self._rest_q
+        mujoco.mj_kinematics(m, d)
+        keep = [g for g in protected if self._geom_low(d, [g]) >= self._table.z + self._table.clearance]
+        return keep, fingers
+
+    @staticmethod
+    def _geom_low(data, geoms) -> float:
+        """Lowest z of the geoms' bounding boxes (conservative for meshes)."""
+        m = data.model
+        low = math.inf
+        for g in geoms:
+            half, center = m.geom_aabb[g][3:], m.geom_aabb[g][:3]
+            rot = np.asarray(data.geom_xmat[g]).reshape(3, 3)
+            # lowest corner of an oriented box: centre z minus the |R row z| . half extents
+            z = float(data.geom_xpos[g][2] + rot[2] @ center - np.abs(rot[2]) @ half)
+            low = min(low, z)
+        return low
+
+    def _table_lows(self, fk) -> tuple[float, float]:
+        protected, fingers = self._table_geoms
+        return self._geom_low(fk, protected), self._geom_low(fk, fingers)
 
     # ------------------------------------------------------------ recenter / clutch / home
 
@@ -847,6 +921,14 @@ class NeroArmIK:
         fk.qpos[:] = data.qpos
         fk.qpos[:7] = q
         mujoco.mj_kinematics(self._model, fk)
+        if self._table is not None:
+            low_p, low_f = self._table_lows(fk)
+            low_p, low_f = low_p + self._table_offset[0], low_f + self._table_offset[1]
+            now_p, now_f = self._table_now
+            t = self._table
+            if (low_p < t.z + t.clearance and low_p < now_p - 1e-9) or (
+                    low_f < t.z + t.finger_clearance and low_f < now_f - 1e-9):
+                return False
         pos, cur = self.ee_pose(fk)
         return (float(np.linalg.norm(pos - target)) <= REACH_POS_TOL
                 and Rotation.from_matrix(rot @ cur.T).magnitude() <= REACH_ROT_TOL)
@@ -856,8 +938,22 @@ class NeroArmIK:
         ``max_joint_speed`` allows this tick), bisect the step from the last accepted (_target,
         rotation) toward it and keep the farthest pose the IK meets. Sets _target and _rot_target
         to what was accepted, so the target never runs ahead of the commanded pose."""
+        import mujoco
         from scipy.spatial.transform import Rotation, Slerp
 
+        if self._table is not None:
+            # Lows of the commanded pose and of the actual one (sim state / hardware feedback in
+            # ``data``): an arm that sags below its command (the sim arm hangs ~2.5 cm at J2/J4)
+            # shifts every check down by that much, so the clearance holds for the real hand.
+            fk = self._fk_data
+            fk.qpos[:] = data.qpos
+            mujoco.mj_kinematics(self._model, fk)
+            actual = self._table_lows(fk)
+            fk.qpos[:7] = self._q
+            mujoco.mj_kinematics(self._model, fk)
+            cmd = self._table_lows(fk)
+            self._table_offset = (min(0.0, actual[0] - cmd[0]), min(0.0, actual[1] - cmd[1]))
+            self._table_now = (cmd[0] + self._table_offset[0], cmd[1] + self._table_offset[1])
         rot_goal = self._rot_target
         q = self._ik(data, goal)
         if self._meets(data, q, goal, rot_goal, dt):
