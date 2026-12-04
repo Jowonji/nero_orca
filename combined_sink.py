@@ -62,6 +62,8 @@ logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent
 SCENE_XML = ROOT / "models" / "nero_orca_scene.xml"
+PICK_SCENE_XML = ROOT / "models" / "nero_orca_pick_scene.xml"  # + table and a 5 cm cube
+SCENES = {"default": SCENE_XML, "pick": PICK_SCENE_XML}
 
 NERO_JOINT_IDS = [f"nero_joint{i}" for i in range(1, 8)]
 HAND_PREFIX = "orca_right_"
@@ -548,6 +550,20 @@ class CombinedNeroOrcaSink(RecordableSink):
         assert self._arm_ik is not None, "connect() first"
         with self._lock:
             self._arm_ik.start_home()
+
+    def reset_scene_objects(self) -> None:
+        """Put free bodies (scene objects, e.g. the pick cube) back to their model pose, at rest."""
+        import mujoco
+
+        assert self._model is not None and self._data is not None
+        m = self._model
+        with self._lock:
+            for j in range(m.njnt):
+                if m.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE:
+                    qa, va = int(m.jnt_qposadr[j]), int(m.jnt_dofadr[j])
+                    self._data.qpos[qa:qa + 7] = m.qpos0[qa:qa + 7]
+                    self._data.qvel[va:va + 6] = 0.0
+            mujoco.mj_forward(m, self._data)
 
     def go_home(self) -> None:
         assert self._model is not None and self._data is not None

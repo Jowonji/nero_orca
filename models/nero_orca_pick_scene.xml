@@ -1,0 +1,28 @@
+<mujoco model="nero_orca_pick">
+  <!-- Pick & Place scene (sim_follow --scene pick): nero_orca_scene.xml plus a table top at the
+       robot base plane (z = 0, the table guard's plane), one 5 cm cube and a place zone.
+       Grasping is by contact and friction only (no welds, no pose writes). The cube's free joint
+       comes after the robot's joints, so qpos[:7] stays the arm. Elliptic cones with impratio 10
+       (scene-local) are MuJoCo's usual setting for stable frictional grasps. -->
+  <include file="nero_orca_scene.xml"/>
+  <option cone="elliptic" impratio="10"/>
+  <asset>
+    <material name="pick_table" rgba="0.55 0.45 0.35 1"/>
+    <material name="pick_cube" rgba="0.85 0.2 0.2 1"/>
+    <material name="pick_zone" rgba="0.2 0.8 0.3 0.35"/>
+  </asset>
+  <worldbody>
+    <!-- table top z = 0, from x -0.25 (clear of the base) to -0.95 m -->
+    <geom name="pick_table" type="box" pos="-0.60 0 -0.01" size="0.35 0.45 0.01" material="pick_table"
+          friction="0.8 0.005 0.0001"/>
+    <!-- place zone: visual only -->
+    <geom name="pick_place_zone" type="box" pos="-0.58 -0.20 0.0005" size="0.06 0.06 0.0005"
+          material="pick_zone" contype="0" conaffinity="0"/>
+    <body name="pick_cube" pos="-0.62 0.06 0.025">
+      <freejoint name="pick_cube_free"/>
+      <!-- 5 cm, 60 g (density ~480 kg/m^3, wood) -->
+      <geom name="pick_cube" type="box" size="0.025 0.025 0.025" mass="0.06" material="pick_cube"
+            friction="1.0 0.01 0.001" condim="4" solref="0.005 1"/>
+    </body>
+  </worldbody>
+</mujoco>

@@ -113,7 +113,8 @@ def walls(ik) -> np.ndarray:
 class KeyCommands:
     """Single-key commands from the terminal (c clutch, r recenter, h home); off when stdin is not a tty."""
 
-    HELP = "keys: c = clutch on/off, r = recenter (arm stays), h = home (arm returns slowly)"
+    HELP = ("keys (this terminal, no Enter): c = clutch on/off, r = recenter (arm stays), "
+            "h = home (arm returns slowly), o = reset scene objects")
 
     def __init__(self, sink, stop: threading.Event) -> None:
         self._sink, self._stop = sink, stop
@@ -128,6 +129,9 @@ class KeyCommands:
         elif key == "r":
             self._sink.recenter_arm()
             print("[key] recenter: arm stays, current hand place is the new reference", flush=True)
+        elif key == "o":
+            self._sink.reset_scene_objects()
+            print("[key] scene objects reset", flush=True)
         elif key == "h":
             self.clutch_engaged = True
             self._sink.set_arm_clutch(True)
@@ -177,7 +181,7 @@ def arm_options(args, parser) -> tuple[str, dict]:
         if args.workspace is not None:
             c = np.array(args.workspace, dtype=np.float64) / 100.0
             workspace = ((c[0], c[2], c[4]), (c[1], c[3], c[5]))
-        return "position-first", position_first_options(args.hand_home or "level", rotation, workspace)
+        return "position-first", position_first_options(args.hand_home or "down45", rotation, workspace)
     if args.orientation:
         return "6dof", ({} if rotation.passthrough and rotation.max_speed_deg is None else {"rotation": rotation})
     return "position", {}
@@ -195,11 +199,15 @@ class TickLog:
             "t", "tracker_valid", "epoch", "holding", "wrist_base", "target", "rot_target", "ee_pos", "ee_rot",
             "ee_pos_cmd", "ee_rot_cmd",
             "q_cmd", "q_sim", "orca_wrist_cmd", "orca_wrist_sim", "flex_sensitivity", "flex_holding",
-            "rot_input", "clutch_engaged", "homing", "reach_limited", "wall")}
+            "rot_input", "clutch_engaged", "homing", "reach_limited", "wall", "object_pos", "hand_cmd")}
 
     def __init__(self, command_pose: CommandPose) -> None:
+        import mujoco
+
         self.__init_rows()
         self._command_pose = command_pose
+        obj = mujoco.mj_name2id(command_pose._model, mujoco.mjtObj.mjOBJ_BODY, "pick_cube")
+        self._object = obj if obj >= 0 else None
 
     def sample(self, sink, source, wrist: OrcaWristFromGlove | None, t0: float) -> None:
         ik = sink._arm_ik
@@ -221,6 +229,10 @@ class TickLog:
                 "flex_holding": True if wrist is None else wrist.est.holding,
                 "rot_input": ik.rotation_input.copy(), "clutch_engaged": ik.clutch_engaged, "homing": ik.homing,
                 "reach_limited": ik.reach_limited, "wall": walls(ik),
+                "object_pos": (np.array(data.xpos[self._object], dtype=np.float64) if self._object is not None
+                               else np.full(3, np.nan)),
+                "hand_cmd": np.array([float((sink._last_hand.data if sink._last_hand is not None else {}).get(j) or 0.0)
+                                      for j in sink._orca_joint_ids]),
             }
         for k, v in row.items():
             self.rows[k].append(v)
@@ -240,7 +252,7 @@ def main() -> None:
     parser.add_argument("--position-first", action="store_true",
                         help="Pick & Place: follow position, hold the hand orientation (see --rot-*)")
     parser.add_argument("--hand-home", choices=sorted(HAND_HOMES), default=None,
-                        help="position-first home orientation (default level)")
+                        help="position-first home orientation (default down45)")
     parser.add_argument("--rot-gain", type=float, default=None,
                         help="share of the forearm rotation passed on (position-first 0, 6-DoF 1)")
     parser.add_argument("--rot-axes", default=None, help=f"comma list from {','.join(ROTATION_AXES)} (default all)")
@@ -249,7 +261,9 @@ def main() -> None:
     parser.add_argument("--workspace", type=float, nargs=6, default=None,
                         metavar=("XLO", "XHI", "YLO", "YHI", "ZLO", "ZHI"),
                         help="position-first box around the home, cm (default from --hand-home)")
-    parser.add_argument("--no-keys", dest="keys", action="store_false", help="no c/r/h terminal keys")
+    parser.add_argument("--no-keys", dest="keys", action="store_false", help="no c/r/h/o terminal keys")
+    parser.add_argument("--scene", choices=("default", "pick"), default="default",
+                        help="pick: table + 5 cm cube + place zone (grasp by contact)")
     parser.add_argument("--rokoko", action="store_true", help="Orca fingers + wrist from the Rokoko glove")
     parser.add_argument("--rokoko-port", type=int, default=None)
     parser.add_argument("--urdf-path", default=_default_urdf(), help="Orca hand URDF for retargeting")
@@ -273,12 +287,13 @@ def main() -> None:
         if not calib.forearm:
             parser.error("the calibration has no forearm block (tracker mode Orca wrist); see DEVELOPMENT_LOG 2026-12-04")
 
-    from combined_sink import CombinedNeroOrcaSink
+    from combined_sink import SCENES, CombinedNeroOrcaSink
     from orca_teleop.pipeline import _SHUTDOWN
 
     sink = CombinedNeroOrcaSink(
         control_hz=args.control_hz, show_viewer=args.viewer, nero_output=NERO_OUTPUT, orca_output=ORCA_OUTPUT,
         track_orientation=args.orientation, ik_target=IK_TARGET, arm_ik_options=ik_options,
+        scene_xml=SCENES[args.scene],
     )
     sink.connect()
     sink.set_robot_frame_scale(calib.translation_scale)
@@ -386,7 +401,7 @@ def main() -> None:
             meta = {"argv": sys.argv, "ik_target": IK_TARGET, "orientation": args.orientation, "mode": mode,
                     "rotation": dataclasses.asdict(ik_info._rotation),
                     "workspace_lo": ik_info._clamp_lo.tolist(), "workspace_hi": ik_info._clamp_hi.tolist(),
-                    "hand_home": args.hand_home or ("level" if mode == "position-first" else None),
+                    "hand_home": args.hand_home or ("down45" if mode == "position-first" else None), "scene": args.scene,
                     "rokoko": args.rokoko, "wrist_gain": args.wrist_gain, "control_hz": args.control_hz,
                     "calibration": calib.to_dict()}
             print(f"log -> {log.save(args.log, meta)}")
