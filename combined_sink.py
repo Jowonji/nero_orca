@@ -170,6 +170,7 @@ class CombinedNeroOrcaSink(RecordableSink):
         pick_place: bool = False,
         pick_pitch_deg: float | None = None,
         track_orientation: bool = False,
+        ik_target: str = "carpals",
     ) -> None:
         self._scene_xml = Path(scene_xml) if scene_xml is not None else SCENE_XML
         self._camera_config = camera_config or SimCameraConfig(
@@ -182,6 +183,7 @@ class CombinedNeroOrcaSink(RecordableSink):
         self._pick_place = bool(pick_place)
         self._pick_pitch_deg = None if pick_pitch_deg is None else float(pick_pitch_deg)
         self._track_orientation = bool(track_orientation)
+        self._ik_target = str(ik_target)
         self._home_q = np.array(REST_QPOS, dtype=np.float64)
         if nero_output != "sim" and nero_device is None:
             nero_device = PyAgxNero(channel=nero_can)
@@ -255,6 +257,7 @@ class CombinedNeroOrcaSink(RecordableSink):
             pick_place=self._pick_place,
             pick_pitch_deg=self._pick_pitch_deg,
             track_orientation=self._track_orientation,
+            ik_target=self._ik_target,
         )
         self._home_q = self._arm_ik.home_q
         apply_rest_pose(model, data, self._home_q)

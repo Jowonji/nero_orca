@@ -146,5 +146,89 @@ class RobotFrameTest(unittest.TestCase):
         np.testing.assert_allclose(delta, rot_z(20), atol=0.02)
 
 
+class WristAxisTargetTest(RobotFrameTest):
+    """``ik_target="wrist_axis"``: the target is the Orca wrist joint's anchor with the orientation of
+    the body that carries it, so the Orca wrist angle does not move the target or the arm."""
+
+    def make_ik(self, orient: bool = False) -> NeroArmIK:
+        ik = NeroArmIK(self.model, track_orientation=orient, ik_target="wrist_axis")
+        ik.capture_rest_ee(self.data)
+        return ik
+
+    def wrist(self) -> tuple[int, int]:
+        j = self.mujoco.mj_name2id(self.model, self.mujoco.mjtObj.mjOBJ_JOINT, arm_ik.ORCA_WRIST_JOINT)
+        return j, int(self.model.jnt_qposadr[j])
+
+    def achieved(self, ik) -> tuple[np.ndarray, np.ndarray]:
+        self.data.qpos[:7] = ik._q
+        self.mujoco.mj_forward(self.model, self.data)
+        return ik.ee_pose(self.data)
+
+    def test_target_is_the_wrist_anchor_for_every_wrist_angle(self) -> None:
+        ik = self.make_ik(orient=True)
+        j, adr = self.wrist()
+        self.data.qpos[:7] = ik.home_q
+        poses = []
+        for deg in (0.0, 30.0, -50.0, 35.0, -65.0):
+            self.data.qpos[adr] = math.radians(deg)
+            self.mujoco.mj_forward(self.model, self.data)
+            pos, rot = ik.ee_pose(self.data)
+            np.testing.assert_allclose(pos, self.data.xanchor[j], atol=1e-9)  # on the wrist axis
+            poses.append((pos, rot))
+        for pos, rot in poses[1:]:
+            np.testing.assert_allclose(pos, poses[0][0], atol=1e-12)
+            np.testing.assert_allclose(rot, poses[0][1], atol=1e-12)
+
+    def test_orca_wrist_angle_does_not_move_the_arm(self) -> None:
+        # Counterpart of the Carpals case, where a +30 deg Orca wrist made the IK cancel it
+        # (J7 -40 deg, J2 +12 deg) to keep the hand pose.
+        # Two identical IKs on the same input; only one hand's Orca wrist moves.
+        _, adr = self.wrist()
+        still, moved = self.make_ik(orient=True), NeroArmIK(self.model, track_orientation=True, ik_target="wrist_axis")
+        data_moved = self.mujoco.MjData(self.model)
+        moved.capture_rest_ee(data_moved)
+        still.robot_frame_hold_s = moved.robot_frame_hold_s = 0.0
+        p, r0 = np.array([-0.4, 0.1, 0.3]), np.eye(3)
+        self.mirror.update_robot_pose(p, r0, 1)
+        angles = [0.0] * 10 + [30.0] * 15 + [-50.0] * 15 + [35.0] * 15 + [-65.0] * 15
+        for i, deg in enumerate(angles):
+            self.clock.t += self.DT
+            if i >= 5:
+                self.mirror.update_robot_pose(p + [0.03, -0.02, 0.04], rot_z(15) @ r0, 1)
+            data_moved.qpos[adr] = math.radians(deg)
+            q_still = still.solve(self.data, self.mirror.snapshot())
+            q_moved = moved.solve(data_moved, self.mirror.snapshot())
+            np.testing.assert_allclose(q_moved, q_still, atol=1e-9)
+        self.assertGreater(float(np.max(np.abs(q_still - still.home_q))), 0.05)  # the arm did move
+
+    def test_reaches_position_and_orientation_targets_within_limits(self) -> None:
+        ik = self.make_ik(orient=True)
+        ik.robot_frame_hold_s = 0.0
+        p, r0 = np.array([-0.4, 0.1, 0.3]), np.eye(3)
+        self.mirror.update_robot_pose(p, r0, 1)
+        self.tick(ik, 0.5, lambda: self.mirror.update_robot_pose(p, r0, 1))
+        from scipy.spatial.transform import Rotation
+
+        lo = np.array([s["sim_lower"] for s in arm_ik.JOINTS])
+        hi = np.array([s["sim_upper"] for s in arm_ik.JOINTS])
+        for move, rot in (([-0.08, 0.0, 0.0], rot_z(0)), ([0.0, 0.10, 0.05], rot_z(25)),
+                          ([0.05, -0.08, -0.06], Rotation.from_euler("y", 20, degrees=True).as_matrix()),
+                          ([0.0, 0.0, 0.0], Rotation.from_euler("x", -25, degrees=True).as_matrix())):
+            self.tick(ik, 4.0, lambda: self.mirror.update_robot_pose(p + move, rot @ r0, 1))
+            pos, cur = self.achieved(ik)
+            self.assertLess(float(np.linalg.norm(pos - ik._target)), 2e-3)
+            err = Rotation.from_matrix(ik.ee_rotation_target @ cur.T).magnitude()
+            self.assertLess(math.degrees(err), 1.0)
+            np.testing.assert_allclose(ik._target - ik._rest_ee, move, atol=2e-3)
+            self.assertTrue(np.all(ik._q >= lo - 1e-9) and np.all(ik._q <= hi + 1e-9))
+
+    def test_carpals_remains_the_default_and_pick_mode_rejects_wrist_axis(self) -> None:
+        self.assertEqual(NeroArmIK(self.model).ik_target, "carpals")
+        with self.assertRaises(ValueError):
+            NeroArmIK(self.model, pick_place=True, ik_target="wrist_axis")
+        with self.assertRaises(ValueError):
+            NeroArmIK(self.model, ik_target="flange")
+
+
 if __name__ == "__main__":
     unittest.main()

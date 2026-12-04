@@ -40,6 +40,10 @@ from limits import JOINTS, REST_QPOS
 
 EE_BODY = "orca_right_R-Carpals_8d1f1041"
 ORCA_WRIST_JOINT = "orca_right_wrist"
+# IK target frames. "carpals": EE_BODY, after the Orca wrist (camera/glove modes, unchanged).
+# "wrist_axis": the Orca wrist joint's anchor on the wrist axis, with the orientation of the body
+# that carries the joint (fixed to the flange), so the Orca wrist angle never moves the target.
+IK_TARGETS = ("carpals", "wrist_axis")
 # Image +x (right) → robot +Y; image +y (down) → robot -Z; hand farther → robot +X.
 IMAGE_ASPECT = 640.0 / 480.0
 LATERAL_GAIN = 0.40  # m per image height
@@ -347,6 +351,7 @@ class NeroArmIK:
         pick_place: bool = False,
         pick_pitch_deg: float | None = None,
         track_orientation: bool = False,
+        ik_target: str = "carpals",
     ) -> None:
         """``mirror_lateral``: the camera faces the operator (a mirror view), so the
         operator's right is the image's left; flip robot Y so right still means right.
@@ -355,11 +360,17 @@ class NeroArmIK:
         level, hand pointing forward; 135 = fingers ~45 deg down for top-down table grasps).
         ``track_orientation``: 6-DoF mode (not with pick_place): all seven joints follow the
         hand's position *and* orientation change (``WristPosition.hand_rot``), starting from
-        the level-flange home; the spare DoF settles toward that home (elbow down)."""
+        the level-flange home; the spare DoF settles toward that home (elbow down).
+        ``ik_target``: ``"carpals"`` (default) or ``"wrist_axis"`` (see IK_TARGETS; tracker mode,
+        where the Orca wrist is driven separately and must not feed back into the arm)."""
         import mujoco
 
         if pick_place and track_orientation:
             raise ValueError("track_orientation is the free 6-DoF mode; not with pick_place")
+        if ik_target not in IK_TARGETS:
+            raise ValueError(f"ik_target must be one of {IK_TARGETS}, got {ik_target!r}")
+        if pick_place and ik_target != "carpals":
+            raise ValueError("pick_place evaluates the hand at a pinned Orca wrist: carpals target only")
         self._model = model
         self._pick_pitch = PICK_PITCH if pick_pitch_deg is None else math.radians(pick_pitch_deg)
         self._reach = _reach_tables(self._pick_pitch)
@@ -377,6 +388,20 @@ class NeroArmIK:
         # Pick mode evaluates the hand at PICK_ORCA_WRIST_DEG regardless of the sink's state.
         wrist = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, ORCA_WRIST_JOINT)
         self._wrist_adr = int(model.jnt_qposadr[wrist]) if wrist >= 0 else None
+        self.ik_target = ik_target
+        self._ee_point: np.ndarray | None = None  # target point in the EE body frame (None = origin)
+        if ik_target == "wrist_axis":
+            if wrist < 0 or int(model.jnt_bodyid[wrist]) != self._ee:
+                raise RuntimeError(f"{ORCA_WRIST_JOINT} must belong to {EE_BODY}")
+            # The joint's body (Carpals) is attached to its parent by a fixed pos/quat; the joint
+            # anchor expressed in the parent frame is therefore constant for every wrist angle.
+            parent = int(model.body_parentid[self._ee])
+            rot = np.zeros(9)
+            mujoco.mju_quat2Mat(rot, model.body_quat[self._ee])
+            self._ee_point = np.array(model.body_pos[self._ee], dtype=np.float64) + rot.reshape(3, 3) @ np.array(
+                model.jnt_pos[wrist], dtype=np.float64
+            )
+            self._ee = parent
         self._lo = np.array([spec["sim_lower"] for spec in JOINTS], dtype=np.float64)
         self._hi = np.array([spec["sim_upper"] for spec in JOINTS], dtype=np.float64)
         self._pick = bool(pick_place)
@@ -440,7 +465,7 @@ class NeroArmIK:
             self._q = self._ik_pick(data, PICK_HOME_EE)
         data.qpos[:7] = self._q
         mujoco.mj_kinematics(self._model, data)
-        miss = float(np.linalg.norm(PICK_HOME_EE - data.xpos[self._ee]))
+        miss = float(np.linalg.norm(PICK_HOME_EE - self._ee_pos(data)))
         if miss > 0.005:
             raise RuntimeError(f"pick-and-place home unreachable ({miss * 100:.1f} cm off)")
         return self._q.copy()
@@ -451,7 +476,7 @@ class NeroArmIK:
         data.qpos[:7] = self._rest_q
         self._pin_wrist(data)
         mujoco.mj_forward(self._model, data)
-        self._rest_ee = np.array(data.xpos[self._ee], dtype=np.float64)
+        self._rest_ee = self._ee_pos(data)
         self._anchor_ee = self._rest_ee.copy()
         self._target = self._rest_ee.copy()
         self._rest_rot = np.array(data.xmat[self._ee], dtype=np.float64).reshape(3, 3)
@@ -610,6 +635,25 @@ class NeroArmIK:
     def ee_rotation_target(self) -> np.ndarray:
         return self._rot_target.copy()
 
+    def _ee_pos(self, data) -> np.ndarray:
+        """World position of the IK target point (EE body origin, or the wrist-axis anchor)."""
+        pos = np.array(data.xpos[self._ee], dtype=np.float64)
+        if self._ee_point is None:
+            return pos
+        return pos + np.asarray(data.xmat[self._ee], dtype=np.float64).reshape(3, 3) @ self._ee_point
+
+    def _jac(self, data, jacp: np.ndarray, jacr: np.ndarray | None) -> None:
+        import mujoco
+
+        if self._ee_point is None:
+            mujoco.mj_jacBody(self._model, data, jacp, jacr, self._ee)
+        else:
+            mujoco.mj_jac(self._model, data, jacp, jacr, self._ee_pos(data), self._ee)
+
+    def ee_pose(self, data) -> tuple[np.ndarray, np.ndarray]:
+        """(position, 3x3 orientation) of the IK target frame in ``data``'s current state."""
+        return self._ee_pos(data), np.array(data.xmat[self._ee], dtype=np.float64).reshape(3, 3)
+
     def _limit_joint_step(self, q: np.ndarray, dt: float) -> np.ndarray:
         """Scale the whole joint step down uniformly (keeps J7 = pitch - J2 - J4 exact)."""
         step = q - self._q
@@ -631,8 +675,8 @@ class NeroArmIK:
             for _ in range(IK_ITERS):
                 data.qpos[:7] = q
                 mujoco.mj_forward(self._model, data)
-                err = target - np.asarray(data.xpos[self._ee], dtype=np.float64)
-                mujoco.mj_jacBody(self._model, data, jacp, None, self._ee)
+                err = target - self._ee_pos(data)
+                self._jac(data, jacp, None)
                 j = jacp[:, :7]
                 j_pinv = j.T @ np.linalg.inv(j @ j.T + DAMPING * np.eye(3))
                 dq = j_pinv @ err
@@ -663,10 +707,10 @@ class NeroArmIK:
             for _ in range(IK_ITERS):
                 data.qpos[:7] = q
                 mujoco.mj_forward(self._model, data)
-                pos_err = target - np.asarray(data.xpos[self._ee], dtype=np.float64)
+                pos_err = target - self._ee_pos(data)
                 cur = np.asarray(data.xmat[self._ee], dtype=np.float64).reshape(3, 3)
                 rot_err = Rotation.from_matrix(self._rot_target @ cur.T).as_rotvec()
-                mujoco.mj_jacBody(self._model, data, jacp, jacr, self._ee)
+                self._jac(data, jacp, jacr)
                 j = np.vstack([jacp[:, :7], ORIENT_WEIGHT * jacr[:, :7]])
                 err = np.concatenate([pos_err, ORIENT_WEIGHT * rot_err])
                 j_pinv = j.T @ np.linalg.inv(j @ j.T + DAMPING * np.eye(6))
@@ -698,10 +742,10 @@ class NeroArmIK:
                 q[6] = self._pick_pitch - q[1] - q[3]
                 data.qpos[:7] = q
                 mujoco.mj_forward(self._model, data)
-                err = target - np.asarray(data.xpos[self._ee], dtype=np.float64)
+                err = target - self._ee_pos(data)
                 if float(np.linalg.norm(err)) < 1e-4:
                     break
-                mujoco.mj_jacBody(self._model, data, jacp, None, self._ee)
+                self._jac(data, jacp, None)
                 j = jacp[:, :7].copy()
                 j[:, 1] -= j[:, 6]  # J7 moves by -(dJ2 + dJ4)
                 j[:, 3] -= j[:, 6]
