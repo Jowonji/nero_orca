@@ -6,20 +6,25 @@ The Nero arm and the Orca hand are both ``sim``: this script has no option to ch
 - Arm: the calibrated tracker (distal forearm) through ``NeroArmIK``'s robot-frame input with the
   ``wrist_axis`` IK target (Orca wrist joint anchor; the Orca wrist angle never moves the arm).
   Position only by default, ``--orientation`` for the 6-DoF mode, ``--position-first`` for Pick &
-  Place: the 6-DoF solver with the hand held at a task home orientation (``--hand-home``, level by
+  Place: the 6-DoF solver with the hand held at a task home orientation (``--hand-home``, down30 by
   default; ``--rot-gain`` 0 by default, ``--rot-axes`` / ``--rot-deadband`` / ``--rot-max-speed``
-  let chosen axes through), a workspace inside that orientation's reach and a reach guard.
+  let chosen axes through), a workspace inside that orientation's reach, a reach guard and a live
+  table guard (fingers may touch the table, the rest of the robot keeps 1 cm).
 - Keys in this terminal: ``c`` clutch (arm holds and ignores the tracker; ``c`` again re-engages
   from where the arm is), ``r`` recenter (keep the arm, take the hand's current place as the new
-  reference), ``h`` home (arm back to the home pose, slowly, then re-anchors).
+  reference), ``h`` home (arm back to the home pose, slowly, then re-anchors), ``o`` put scene
+  objects back (``--scene pick``: table, 5 cm cube, place zone).
 - ``--rokoko``: the glove drives the Orca fingers (existing retargeter) and the Orca wrist
-  (glove hand vs tracker forearm, ``tracker.wrist_flex``). The glove never feeds the arm.
+  (glove hand vs tracker forearm, ``tracker.wrist_flex``; position-first softens it: deadband 10 deg,
+  gain 0.6, flexion cap 20 deg). The glove never feeds the arm.
 
     PY=../orca_teleop/.venv/bin/python
     $PY -m tracker.sim_follow                                  # arm position only
     $PY -m tracker.sim_follow --orientation                    # arm 6-DoF
     $PY -m tracker.sim_follow --orientation --rokoko           # + Orca fingers and wrist
     $PY -m tracker.sim_follow --position-first [--rokoko]      # Pick & Place: position, fixed hand
+    $PY -m tracker.sim_follow --position-first --scene pick --rokoko --log datasets/tracker/<new>.npz
+                                                               # baseline 1 (MuJoCo Pick & Place)
     $PY -m tracker.sim_follow ... --log datasets/tracker/<name>.npz   # per-tick record (never overwrites)
 
 Once a second the terminal shows the tracker state, HOLD/FOLLOW, the wrist motion in base axes since
