@@ -171,7 +171,11 @@ class CombinedNeroOrcaSink(RecordableSink):
         pick_pitch_deg: float | None = None,
         track_orientation: bool = False,
         ik_target: str = "carpals",
+        arm_ik_options: dict | None = None,
     ) -> None:
+        """``arm_ik_options``: extra ``NeroArmIK`` keyword arguments (rotation shaping, workspace,
+        reach guard, speed limits; e.g. ``arm_ik.position_first_options()``), which may also set
+        ``track_orientation`` / ``pick_pitch_deg``."""
         self._scene_xml = Path(scene_xml) if scene_xml is not None else SCENE_XML
         self._camera_config = camera_config or SimCameraConfig(
             name="frontal", width=RECORD_WIDTH, height=RECORD_HEIGHT, shadows=False
@@ -184,6 +188,7 @@ class CombinedNeroOrcaSink(RecordableSink):
         self._pick_pitch_deg = None if pick_pitch_deg is None else float(pick_pitch_deg)
         self._track_orientation = bool(track_orientation)
         self._ik_target = str(ik_target)
+        self._arm_ik_options = dict(arm_ik_options or {})
         self._orca_wrist_override: float | None = None
         self._home_q = np.array(REST_QPOS, dtype=np.float64)
         if nero_output != "sim" and nero_device is None:
@@ -252,14 +257,15 @@ class CombinedNeroOrcaSink(RecordableSink):
         self._map_actuators(mujoco, model)
 
         self._wrist_positions.reset()
-        self._arm_ik = NeroArmIK(
-            model,
-            mirror_lateral=self._mirror_lateral,
-            pick_place=self._pick_place,
-            pick_pitch_deg=self._pick_pitch_deg,
-            track_orientation=self._track_orientation,
-            ik_target=self._ik_target,
-        )
+        ik_kwargs = {
+            "mirror_lateral": self._mirror_lateral,
+            "pick_place": self._pick_place,
+            "pick_pitch_deg": self._pick_pitch_deg,
+            "track_orientation": self._track_orientation,
+            "ik_target": self._ik_target,
+        }
+        ik_kwargs.update(self._arm_ik_options)
+        self._arm_ik = NeroArmIK(model, **ik_kwargs)
         self._home_q = self._arm_ik.home_q
         apply_rest_pose(model, data, self._home_q)
         self._arm_ik.capture_rest_ee(data)
@@ -523,6 +529,25 @@ class CombinedNeroOrcaSink(RecordableSink):
     @property
     def arm_holding(self) -> bool:
         return self._arm_ik is None or self._arm_ik.holding
+
+    def recenter_arm(self) -> None:
+        """Keep the arm where it is; the next arm input sample becomes the new reference."""
+        assert self._arm_ik is not None, "connect() first"
+        with self._lock:
+            self._arm_ik.recenter()
+
+    def set_arm_clutch(self, engaged: bool) -> None:
+        """Disengaged: the arm holds and ignores its input; engaging re-anchors without a jump."""
+        assert self._arm_ik is not None, "connect() first"
+        with self._lock:
+            self._arm_ik.set_clutch(engaged)
+
+    def home_arm(self) -> None:
+        """Return the arm to its home pose through the control loop (joint space, rate-limited;
+        unlike ``go_home``, which jumps the sim / blocks on hardware)."""
+        assert self._arm_ik is not None, "connect() first"
+        with self._lock:
+            self._arm_ik.start_home()
 
     def go_home(self) -> None:
         assert self._model is not None and self._data is not None

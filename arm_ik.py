@@ -25,6 +25,13 @@ the same metric filter, clamps, speed limits and IK. It re-anchors whenever the 
 epoch changes or the source invalidates (``invalidate``), however short the gap, and then holds for
 ``robot_frame_hold_s`` while re-anchoring to every sample (the tracker settles a few mm after
 recovering), so a relocalisation jump never reaches the arm.
+
+Position-first (tracker Pick & Place, see ``position_first_options``): the 6-DoF solver with the
+hand held at a task home orientation (``HAND_HOMES``; rotation gain 0 by default, ``RotationShaping``
+can let chosen axes through), a workspace box inside that orientation's reach and a reach guard that
+stops the target at the reachable edge instead of trading position for orientation. ``recenter`` /
+``set_clutch`` re-anchor the input without moving the arm; ``start_home`` drives the arm back to the
+home pose in joint space at ``HOME_JOINT_SPEED``.
 """
 
 from __future__ import annotations
@@ -131,6 +138,103 @@ ORIENT_WEIGHT = 0.2  # m per rad: how hard orientation error pulls vs position e
 ORIENT_MAX_SPEED = math.radians(180.0)  # rad/s of EE rotation
 ORIENT_FILTER_MIN_CUTOFF = np.array([1.5, 1.5, 1.5], dtype=np.float64)  # Hz, rotvec channels
 ORIENT_FILTER_BETA = np.array([10.0, 10.0, 10.0], dtype=np.float64)
+
+# Rotation shaping (6-DoF modes): the input rotation since the anchor, split along the hand's own
+# axes at the anchor (roll = pointing direction, pitch = lateral, yaw = the third; defined on the
+# level home and carried with the hand), masked, soft-deadbanded on its magnitude, then scaled.
+# Masking works on the rotation-vector components (exact for one axis or small rotations).
+ROTATION_AXES = ("roll", "pitch", "yaw")
+
+
+@dataclass(frozen=True)
+class RotationShaping:
+    gain: float = 1.0  # 0 holds the anchor orientation
+    axes: tuple[str, ...] = ROTATION_AXES
+    deadband_deg: float = 0.0  # soft: the first deadband_deg of rotation are dropped, no step
+    max_speed_deg: float | None = None  # EE rotation rate limit (deg/s); None = ORIENT_MAX_SPEED
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.gain) and self.gain >= 0.0):
+            raise ValueError(f"rotation gain must be >= 0, got {self.gain}")
+        bad = [a for a in self.axes if a not in ROTATION_AXES]
+        if bad or len(set(self.axes)) != len(self.axes):
+            raise ValueError(f"rotation axes must be distinct names from {ROTATION_AXES}, got {self.axes}")
+        if not (math.isfinite(self.deadband_deg) and self.deadband_deg >= 0.0):
+            raise ValueError(f"rotation deadband must be >= 0 deg, got {self.deadband_deg}")
+        if self.max_speed_deg is not None and not (math.isfinite(self.max_speed_deg) and self.max_speed_deg > 0.0):
+            raise ValueError(f"rotation max speed must be > 0 deg/s, got {self.max_speed_deg}")
+
+    @property
+    def passthrough(self) -> bool:
+        """The input rotation reaches the goal unchanged (the original 6-DoF behaviour)."""
+        return self.gain == 1.0 and set(self.axes) == set(ROTATION_AXES) and self.deadband_deg == 0.0
+
+    @property
+    def max_speed_rad(self) -> float:
+        return ORIENT_MAX_SPEED if self.max_speed_deg is None else math.radians(self.max_speed_deg)
+
+
+@dataclass(frozen=True)
+class HandHome:
+    """Task home orientation for position-first: the home pose has J3 = J5 = J6 = 0 and
+    J2 + J4 + J7 = ``pitch_deg`` (as PICK_PITCH: 90 = flange level, hand forward), with the IK
+    target at PICK_HOME_EE. ``workspace_lo/hi`` (m, around the home wrist-axis point) are chosen
+    inside the reach that keeps this orientation, above the table (robot base plane, z = 0) with
+    the hand's lowest point >= 2 cm over it at any Orca wrist angle and finger pose."""
+
+    name: str
+    pitch_deg: float
+    workspace_lo: tuple[float, float, float]
+    workspace_hi: tuple[float, float, float]
+    validated: bool  # measured in MuJoCo teleop (M1b onwards); False = offline reach check only
+
+
+# Level (2026-12-04, M1 replay + reach grid, wrist_axis target at (-0.52, 0, 0.23)):
+#   fixed-orientation reach (pos < 1 cm, palm < 3 deg) covers x -10..+10, y +-25 cm for z -25..+15;
+#   the forward-top corner (x -10, z +20) is partly out (the reach guard stops there). The hand
+#   hangs up to 12.3 cm below the wrist axis (open fingers, Orca wrist +35), so z >= -9 cm.
+# Fingers 45 deg down (pitch 135, offline reach grid only): fixed-orientation reach covers x -5..+10,
+#   y +-25 cm for z -10..+5 and narrows forward above that; the hand hangs up to 18.2 cm below the
+#   wrist axis, so z >= -3 cm. Not yet used in MuJoCo teleop.
+HAND_HOMES: dict[str, HandHome] = {
+    "level": HandHome("level", 90.0, (-0.10, -0.25, -0.09), (0.10, 0.25, 0.20), validated=False),
+    "down45": HandHome("down45", 135.0, (-0.05, -0.25, -0.03), (0.10, 0.25, 0.10), validated=False),
+}
+
+def position_first_options(home: str = "level", rotation: RotationShaping | None = None,
+                           workspace: tuple | None = None) -> dict:
+    """NeroArmIK keyword arguments for position-first (use with ik_target="wrist_axis")."""
+    if home not in HAND_HOMES:
+        raise ValueError(f"hand home must be one of {sorted(HAND_HOMES)}, got {home!r}")
+    preset = HAND_HOMES[home]
+    return {
+        "track_orientation": True,
+        "pick_pitch_deg": preset.pitch_deg,
+        "rotation": rotation if rotation is not None else RotationShaping(gain=0.0),
+        "workspace": workspace if workspace is not None else (preset.workspace_lo, preset.workspace_hi),
+        "reach_guard": True,
+        "max_ee_speed": POSITION_FIRST_MAX_EE_SPEED,
+        "max_joint_speed": POSITION_FIRST_MAX_JOINT_SPEED,
+    }
+
+
+# Reach guard: a target the IK cannot meet within these tolerances is pulled back along the step
+# (bisection) to the farthest one it can, so an unreachable goal stops the arm at the edge.
+REACH_POS_TOL = 0.005  # m
+REACH_ROT_TOL = math.radians(2.0)
+REACH_BISECT_STEPS = 5
+# ... and a target that would take a joint closer than this to its (sim) limit, unless the joint is
+# already there and not moving closer, also counts as out of reach (keeps headroom at the box faces:
+# J6 sits on its -41 deg limit at the y +25, x +10, z +20 corner otherwise).
+REACH_JOINT_MARGIN = math.radians(5.0)
+POSITION_FIRST_MAX_EE_SPEED = 0.5  # m/s
+# rad/s per joint on the command, enforced inside the reach guard (the target advances only as far
+# as the joints can follow this tick, so the command never lags its target). Holding the hand's
+# orientation while J1 swings needs the wrist joints to counter-rotate: at 1.0 a 0.25 m/s in-box
+# sweep was slowed 17% of the time (lag p95 3.4 cm), at 1.5 3.6% (1.4 cm). Sim value: the real
+# Nero is capped at 0.6 (hardware.NERO_MAX_JOINT_SPEED), so this needs revisiting before hardware.
+POSITION_FIRST_MAX_JOINT_SPEED = 1.5
+HOME_JOINT_SPEED = 0.5  # rad/s, start_home's joint-space return
 
 DAMPING = 1.5e-3
 STEP_CLIP = 0.12
@@ -352,6 +456,11 @@ class NeroArmIK:
         pick_pitch_deg: float | None = None,
         track_orientation: bool = False,
         ik_target: str = "carpals",
+        rotation: RotationShaping | None = None,
+        workspace: tuple[np.ndarray, np.ndarray] | None = None,
+        reach_guard: bool = False,
+        max_ee_speed: float | None = None,
+        max_joint_speed: float | None = None,
     ) -> None:
         """``mirror_lateral``: the camera faces the operator (a mirror view), so the
         operator's right is the image's left; flip robot Y so right still means right.
@@ -362,7 +471,12 @@ class NeroArmIK:
         hand's position *and* orientation change (``WristPosition.hand_rot``), starting from
         the level-flange home; the spare DoF settles toward that home (elbow down).
         ``ik_target``: ``"carpals"`` (default) or ``"wrist_axis"`` (see IK_TARGETS; tracker mode,
-        where the Orca wrist is driven separately and must not feed back into the arm)."""
+        where the Orca wrist is driven separately and must not feed back into the arm).
+        ``rotation``: how the input rotation reaches the 6-DoF goal (default: unchanged).
+        ``workspace``: (lo, hi) target box around the home (m), replacing POS_CLAMP.
+        ``reach_guard``: 6-DoF only; stop the target where the IK can still meet it.
+        ``max_ee_speed`` (m/s) / ``max_joint_speed`` (rad/s): overrides / an extra command cap.
+        Position-first bundles these: ``position_first_options``."""
         import mujoco
 
         if pick_place and track_orientation:
@@ -371,6 +485,12 @@ class NeroArmIK:
             raise ValueError(f"ik_target must be one of {IK_TARGETS}, got {ik_target!r}")
         if pick_place and ik_target != "carpals":
             raise ValueError("pick_place evaluates the hand at a pinned Orca wrist: carpals target only")
+        if rotation is not None and not rotation.passthrough and not track_orientation:
+            raise ValueError("rotation shaping needs the 6-DoF solver (track_orientation)")
+        if reach_guard and not track_orientation:
+            raise ValueError("reach_guard checks the 6-DoF solution (track_orientation)")
+        if pick_place and (workspace is not None or max_ee_speed is not None or max_joint_speed is not None):
+            raise ValueError("pick_place has its own box and speed limits")
         self._model = model
         self._pick_pitch = PICK_PITCH if pick_pitch_deg is None else math.radians(pick_pitch_deg)
         self._reach = _reach_tables(self._pick_pitch)
@@ -410,10 +530,27 @@ class NeroArmIK:
         if self._pick:
             self._clamp_hi[2] = min(self._clamp_hi[2], float(self._reach["z_hi"]))
         self._max_ee_speed = PICK_MAX_EE_SPEED if self._pick else MAX_EE_SPEED
+        if workspace is not None:
+            lo, hi = (np.array(v, dtype=np.float64).reshape(3) for v in workspace)
+            if not (np.all(lo <= 0.0) and np.all(hi >= 0.0) and np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))):
+                raise ValueError(f"workspace must contain the home: lo {lo}, hi {hi}")
+            self._clamp_lo, self._clamp_hi = lo, hi
+        if max_ee_speed is not None:
+            self._max_ee_speed = float(max_ee_speed)
+        self._max_joint_speed = None if max_joint_speed is None else float(max_joint_speed)
+        self._rotation = rotation if rotation is not None else RotationShaping()
+        self._reach_guard = bool(reach_guard)
+        self._hand_axes_local = np.eye(3)
+        if self._orient and not self._rotation.passthrough:
+            self._hand_axes_local = self._level_hand_axes()
         if self._pick or self._orient:
             self._rest_q = self._pick_home_q()  # level flange in front of the robot
         else:
             self._rest_q = np.array(REST_QPOS, dtype=np.float64)
+        self._fk_data = mujoco.MjData(model)
+        self.reach_limited = False  # the last solve pulled the target back to the reachable edge
+        self._clutch_open = False
+        self._homing = False
         self._q = self._rest_q.copy()
         self._image_filter = OneEuroFilter(FILTER_MIN_CUTOFF, FILTER_BETA, FILTER_D_CUTOFF)
         self._metric_filter = OneEuroFilter(
@@ -433,6 +570,8 @@ class NeroArmIK:
         self._rest_rot = np.eye(3)
         self._anchor_rot = np.eye(3)
         self._rot_target = np.eye(3)
+        self._rot_accepted = np.eye(3)  # reach guard: the rotation of the last accepted target
+        self.rotation_input = np.zeros(3)  # last input rotation since the anchor (base rotvec, before shaping)
         self._rot_origin: np.ndarray | None = None
         self._rot_filter = OneEuroFilter(ORIENT_FILTER_MIN_CUTOFF, ORIENT_FILTER_BETA, FILTER_D_CUTOFF)
         self.robot_frame_scale = ROBOT_FRAME_SCALE
@@ -470,6 +609,79 @@ class NeroArmIK:
             raise RuntimeError(f"pick-and-place home unreachable ({miss * 100:.1f} cm off)")
         return self._q.copy()
 
+    def _level_hand_axes(self) -> np.ndarray:
+        """Hand roll/pitch/yaw axes (columns) in the IK target frame, from the level home: roll =
+        pointing (robot -X, the robot faces -X), pitch = robot +Y, yaw = robot +Z. Carried with the
+        hand, so a tilted home (e.g. fingers down) tilts them too."""
+        import mujoco
+
+        saved = self._pick_pitch
+        try:
+            self._pick_pitch = math.radians(90.0)
+            q = self._pick_home_q()
+        finally:
+            self._pick_pitch = saved
+        data = mujoco.MjData(self._model)
+        data.qpos[:7] = q
+        mujoco.mj_kinematics(self._model, data)
+        rot = np.array(data.xmat[self._ee], dtype=np.float64).reshape(3, 3)
+        return rot.T @ np.array([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]).T
+
+    # ------------------------------------------------------------ recenter / clutch / home
+
+    def recenter(self) -> None:
+        """Keep the arm where it is and take the next input sample as the new reference (as after
+        a tracking gap: robot-frame input then settle-holds for ``robot_frame_hold_s``)."""
+        if self._origin is not None:
+            self._origin = None
+            self._anchor_ee = self._target.copy()
+            self._anchor_rot = self._rot_target.copy()
+            self._rot_origin = None
+
+    def set_clutch(self, engaged: bool) -> None:
+        """Disengaged: the arm holds and ignores the input; engaging again re-anchors (no jump)."""
+        self._clutch_open = not engaged
+        self.recenter()
+
+    @property
+    def clutch_engaged(self) -> bool:
+        return not self._clutch_open
+
+    def start_home(self) -> None:
+        """Drive the arm back to ``home_q`` in joint space at HOME_JOINT_SPEED, input ignored; then
+        the target is the home pose and the next sample re-anchors there."""
+        self.recenter()
+        self._homing = True
+
+    @property
+    def homing(self) -> bool:
+        return self._homing
+
+    def _home_step(self, dt: float) -> np.ndarray:
+        step = self._rest_q - self._q
+        limit = HOME_JOINT_SPEED * dt
+        biggest = float(np.max(np.abs(step)))
+        if biggest <= limit or biggest < 1e-9:
+            self._q = self._rest_q.copy()
+            self._homing = False
+            self._origin = None
+            self._target = self._rest_ee.copy()
+            self._anchor_ee = self._rest_ee.copy()
+            self._rot_target = self._rest_rot.copy()
+            self._rot_accepted = self._rest_rot.copy()
+            self._anchor_rot = self._rest_rot.copy()
+            self._rot_origin = None
+        elif limit > 0.0:
+            import mujoco
+
+            self._q = self._q + step * (limit / biggest)
+            # the target follows the returning arm, so it reads as met throughout (status, logs)
+            self._fk_data.qpos[:7] = self._q
+            mujoco.mj_kinematics(self._model, self._fk_data)
+            pos, rot = self.ee_pose(self._fk_data)
+            self._target, self._rot_target, self._rot_accepted = pos, rot, rot.copy()
+        return self._q.copy()
+
     def capture_rest_ee(self, data) -> None:
         import mujoco
 
@@ -482,6 +694,7 @@ class NeroArmIK:
         self._rest_rot = np.array(data.xmat[self._ee], dtype=np.float64).reshape(3, 3)
         self._anchor_rot = self._rest_rot.copy()
         self._rot_target = self._rest_rot.copy()
+        self._rot_accepted = self._rest_rot.copy()
         self._rot_origin = None
         self._rot_filter.reset()
         self._q = self._rest_q.copy()
@@ -494,11 +707,14 @@ class NeroArmIK:
         self._frame = "camera"
         self._epoch = None
         self._hold_until = 0.0
+        self._homing = False
+        self.reach_limited = False
 
     @property
     def holding(self) -> bool:
-        """True while the arm is held: no anchor yet / input lost, or the post-anchor settle hold."""
-        return self._origin is None or time.perf_counter() < self._hold_until
+        """True while the arm is held: no anchor yet / input lost / clutch open / homing, or the
+        post-anchor settle hold."""
+        return self._homing or self._origin is None or time.perf_counter() < self._hold_until
 
     @property
     def wrist_deg(self) -> float:
@@ -535,6 +751,11 @@ class NeroArmIK:
         now = time.perf_counter()
         dt = 0.0 if self._last_solve is None else min(now - self._last_solve, 0.2)
         self._last_solve = now
+        if self._homing:
+            return self._home_step(dt)
+        if self._clutch_open:
+            self.recenter()
+            return self._q.copy()
 
         stale = wrist is None or now - wrist.stamp > WRIST_TIMEOUT
         source_changed = self._origin is not None and not stale and (
@@ -598,12 +819,88 @@ class NeroArmIK:
             step *= max_step / dist
         elif max_step <= 0.0:
             step[:] = 0.0
-        self._target = self._target + step
-        q = self._ik(data, self._target)
+        if self._reach_guard:
+            q = self._ik_guarded(data, self._target + step, dt)
+        else:
+            self._target = self._target + step
+            q = self._ik(data, self._target)
         if self._pick:
             q = self._limit_joint_step(q, dt)
+        elif self._max_joint_speed is not None:
+            q = self._limit_joint_step(q, dt, self._max_joint_speed)
         self._q = q
         return self._q.copy()
+
+    def _meets(self, data, q: np.ndarray, target: np.ndarray, rot: np.ndarray, dt: float) -> bool:
+        """The IK solution meets (target, rot), keeps REACH_JOINT_MARGIN and, with a joint speed cap,
+        is one tick's move away."""
+        import mujoco
+        from scipy.spatial.transform import Rotation
+
+        if self._max_joint_speed is not None and float(np.max(np.abs(q - self._q))) > self._max_joint_speed * dt + 1e-12:
+            return False
+        margin = np.minimum(q - self._lo, self._hi - q)
+        now = np.minimum(self._q - self._lo, self._hi - self._q)
+        if np.any((margin < REACH_JOINT_MARGIN) & (margin < now - 1e-9)):
+            return False
+        fk = self._fk_data
+        fk.qpos[:] = data.qpos
+        fk.qpos[:7] = q
+        mujoco.mj_kinematics(self._model, fk)
+        pos, cur = self.ee_pose(fk)
+        return (float(np.linalg.norm(pos - target)) <= REACH_POS_TOL
+                and Rotation.from_matrix(rot @ cur.T).magnitude() <= REACH_ROT_TOL)
+
+    def _ik_guarded(self, data, goal: np.ndarray, dt: float) -> np.ndarray:
+        """IK toward (goal, _rot_target); if it misses (out of reach, or more joint motion than
+        ``max_joint_speed`` allows this tick), bisect the step from the last accepted (_target,
+        rotation) toward it and keep the farthest pose the IK meets. Sets _target and _rot_target
+        to what was accepted, so the target never runs ahead of the commanded pose."""
+        from scipy.spatial.transform import Rotation, Slerp
+
+        rot_goal = self._rot_target
+        q = self._ik(data, goal)
+        if self._meets(data, q, goal, rot_goal, dt):
+            self._target = goal
+            self._rot_accepted = rot_goal.copy()
+            self.reach_limited = False
+            return q
+        self.reach_limited = True
+        base_pos, base_rot = self._target.copy(), self._rot_accepted
+        slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([base_rot, rot_goal])))
+        lo, hi = 0.0, 1.0
+        best: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        for _ in range(REACH_BISECT_STEPS):
+            mid = 0.5 * (lo + hi)
+            pos, rot = base_pos + mid * (goal - base_pos), slerp(mid).as_matrix()
+            self._rot_target = rot
+            qc = self._ik(data, pos)
+            if self._meets(data, qc, pos, rot, dt):
+                lo, best = mid, (qc, pos, rot)
+            else:
+                hi = mid
+        if best is None:  # even a small step misses: stay at the last accepted target (no jump)
+            best = (None, base_pos, base_rot)
+        q, pos, rot = best
+        # Slide along the edge: offer what is left of the step one base axis at a time, so pushing
+        # diagonally into the reach edge still moves along it instead of sticking.
+        self._rot_target = rot
+        for axis in np.argsort(-np.abs(goal - pos)):
+            if abs(goal[axis] - pos[axis]) < 1e-4:
+                continue
+            cand = pos.copy()
+            cand[axis] = goal[axis]
+            for frac in (1.0, 0.5, 0.25):
+                trial = pos + frac * (cand - pos)
+                qc = self._ik(data, trial)
+                if self._meets(data, qc, trial, rot, dt):
+                    q, pos = qc, trial
+                    break
+        if q is None:
+            q = self._ik(data, pos)
+        self._target, self._rot_target = pos, rot
+        self._rot_accepted = rot.copy()
+        return q
 
     def _update_orientation(self, hand_rot: np.ndarray | None, dt: float) -> None:
         """Rotate the EE goal by the hand's rotation since the anchor (filtered, rate-limited)."""
@@ -623,13 +920,36 @@ class NeroArmIK:
             delta_robot = Rotation.from_rotvec(rotvec).as_matrix()
         else:
             delta_robot = self._cam_to_robot @ Rotation.from_rotvec(rotvec).as_matrix() @ self._cam_to_robot.T
+        self.rotation_input = Rotation.from_matrix(delta_robot).as_rotvec()
+        if not self._rotation.passthrough:
+            delta_robot = self._shape_rotation(delta_robot)
         goal = delta_robot @ self._anchor_rot
         step = Rotation.from_matrix(goal @ self._rot_target.T).as_rotvec()
         angle = float(np.linalg.norm(step))
-        max_step = ORIENT_MAX_SPEED * dt
+        max_step = self._rotation.max_speed_rad * dt
         if angle > max_step:
             step *= max_step / angle if angle > 0.0 else 0.0
         self._rot_target = Rotation.from_rotvec(step).as_matrix() @ self._rot_target
+
+    def _shape_rotation(self, delta: np.ndarray) -> np.ndarray:
+        """Base-frame rotation since the anchor → masked / deadbanded / scaled along the hand's
+        roll, pitch, yaw axes at the anchor (see RotationShaping)."""
+        from scipy.spatial.transform import Rotation
+
+        shaping = self._rotation
+        if shaping.gain == 0.0 or not shaping.axes:
+            return np.eye(3)
+        axes = self._anchor_rot @ self._hand_axes_local  # hand axes in the base frame (columns)
+        comp = axes.T @ Rotation.from_matrix(delta).as_rotvec()
+        for i, name in enumerate(ROTATION_AXES):
+            if name not in shaping.axes:
+                comp[i] = 0.0
+        mag = float(np.linalg.norm(comp))
+        deadband = math.radians(shaping.deadband_deg)
+        if mag <= deadband:
+            return np.eye(3)
+        comp *= shaping.gain * (mag - deadband) / mag
+        return Rotation.from_rotvec(axes @ comp).as_matrix()
 
     @property
     def ee_rotation_target(self) -> np.ndarray:
@@ -654,10 +974,10 @@ class NeroArmIK:
         """(position, 3x3 orientation) of the IK target frame in ``data``'s current state."""
         return self._ee_pos(data), np.array(data.xmat[self._ee], dtype=np.float64).reshape(3, 3)
 
-    def _limit_joint_step(self, q: np.ndarray, dt: float) -> np.ndarray:
+    def _limit_joint_step(self, q: np.ndarray, dt: float, speed: float = PICK_MAX_JOINT_SPEED) -> np.ndarray:
         """Scale the whole joint step down uniformly (keeps J7 = pitch - J2 - J4 exact)."""
         step = q - self._q
-        ratio = float(np.max(np.abs(step))) / max(PICK_MAX_JOINT_SPEED * dt, 1e-9)
+        ratio = float(np.max(np.abs(step))) / max(speed * dt, 1e-9)
         return self._q + step / ratio if ratio > 1.0 else q
 
     def _ik(self, data, target: np.ndarray) -> np.ndarray:

@@ -5,7 +5,13 @@ The Nero arm and the Orca hand are both ``sim``: this script has no option to ch
 
 - Arm: the calibrated tracker (distal forearm) through ``NeroArmIK``'s robot-frame input with the
   ``wrist_axis`` IK target (Orca wrist joint anchor; the Orca wrist angle never moves the arm).
-  Position only by default, ``--orientation`` for the 6-DoF mode.
+  Position only by default, ``--orientation`` for the 6-DoF mode, ``--position-first`` for Pick &
+  Place: the 6-DoF solver with the hand held at a task home orientation (``--hand-home``, level by
+  default; ``--rot-gain`` 0 by default, ``--rot-axes`` / ``--rot-deadband`` / ``--rot-max-speed``
+  let chosen axes through), a workspace inside that orientation's reach and a reach guard.
+- Keys in this terminal: ``c`` clutch (arm holds and ignores the tracker; ``c`` again re-engages
+  from where the arm is), ``r`` recenter (keep the arm, take the hand's current place as the new
+  reference), ``h`` home (arm back to the home pose, slowly, then re-anchors).
 - ``--rokoko``: the glove drives the Orca fingers (existing retargeter) and the Orca wrist
   (glove hand vs tracker forearm, ``tracker.wrist_flex``). The glove never feeds the arm.
 
@@ -13,6 +19,7 @@ The Nero arm and the Orca hand are both ``sim``: this script has no option to ch
     $PY -m tracker.sim_follow                                  # arm position only
     $PY -m tracker.sim_follow --orientation                    # arm 6-DoF
     $PY -m tracker.sim_follow --orientation --rokoko           # + Orca fingers and wrist
+    $PY -m tracker.sim_follow --position-first [--rokoko]      # Pick & Place: position, fixed hand
     $PY -m tracker.sim_follow ... --log datasets/tracker/<name>.npz   # per-tick record (never overwrites)
 
 Once a second the terminal shows the tracker state, HOLD/FOLLOW, the wrist motion in base axes since
@@ -24,6 +31,7 @@ the EE to ±25/30/25 cm around the home and caps it at 0.8 m/s).
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import math
@@ -37,6 +45,7 @@ from pathlib import Path
 
 import numpy as np
 
+from arm_ik import HAND_HOMES, ROTATION_AXES, RotationShaping, position_first_options
 from rawfile import create_new, require_new
 from tracker.arm_source import TrackerArmSource, check_state18_policy
 from tracker.calibration import DEFAULT_CONFIG, TrackerCalibration, quat_to_matrix
@@ -95,6 +104,85 @@ class CommandPose:
         return ik.ee_pose(self._data)
 
 
+def walls(ik) -> np.ndarray:
+    """Per base axis: -1 / +1 when the target sits on the workspace box's low / high face, else 0."""
+    off = ik._target - ik._rest_ee
+    return (np.where(off >= ik._clamp_hi - 1e-3, 1, 0) - np.where(off <= ik._clamp_lo + 1e-3, 1, 0)).astype(np.int8)
+
+
+class KeyCommands:
+    """Single-key commands from the terminal (c clutch, r recenter, h home); off when stdin is not a tty."""
+
+    HELP = "keys: c = clutch on/off, r = recenter (arm stays), h = home (arm returns slowly)"
+
+    def __init__(self, sink, stop: threading.Event) -> None:
+        self._sink, self._stop = sink, stop
+        self.clutch_engaged = True
+
+    def handle(self, key: str) -> None:
+        key = key.lower()
+        if key == "c":
+            self.clutch_engaged = not self.clutch_engaged
+            self._sink.set_arm_clutch(self.clutch_engaged)
+            print(f"[key] clutch {'ENGAGED: arm follows from here' if self.clutch_engaged else 'OPEN: arm holds'}", flush=True)
+        elif key == "r":
+            self._sink.recenter_arm()
+            print("[key] recenter: arm stays, current hand place is the new reference", flush=True)
+        elif key == "h":
+            self.clutch_engaged = True
+            self._sink.set_arm_clutch(True)
+            self._sink.home_arm()
+            print("[key] home: arm returns to the home pose, then re-anchors", flush=True)
+
+    def run(self) -> None:
+        import select
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)  # single keys, Ctrl+C still raises SIGINT
+            while not self._stop.is_set():
+                ready, _, _ = select.select([sys.stdin], [], [], 0.2)
+                if ready:
+                    ch = sys.stdin.read(1)
+                    if ch:
+                        self.handle(ch)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
+def arm_options(args, parser) -> tuple[str, dict]:
+    """(mode label, extra NeroArmIK options) from the CLI."""
+    shaped = (args.rot_gain is not None or args.rot_axes is not None or args.rot_deadband is not None
+              or args.rot_max_speed is not None)
+    if args.position_first and args.orientation:
+        parser.error("--position-first and --orientation are separate modes")
+    if args.workspace is not None and not args.position_first:
+        parser.error("--workspace is a --position-first option")
+    if args.hand_home is not None and not args.position_first:
+        parser.error("--hand-home is a --position-first option")
+    if shaped and not (args.position_first or args.orientation):
+        parser.error("--rot-* options need --position-first or --orientation")
+    axes = ROTATION_AXES if args.rot_axes is None else tuple(a for a in args.rot_axes.split(",") if a)
+    try:
+        rotation = RotationShaping(
+            gain=(0.0 if args.position_first else 1.0) if args.rot_gain is None else args.rot_gain,
+            axes=axes, deadband_deg=args.rot_deadband or 0.0, max_speed_deg=args.rot_max_speed)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.position_first:
+        workspace = None
+        if args.workspace is not None:
+            c = np.array(args.workspace, dtype=np.float64) / 100.0
+            workspace = ((c[0], c[2], c[4]), (c[1], c[3], c[5]))
+        return "position-first", position_first_options(args.hand_home or "level", rotation, workspace)
+    if args.orientation:
+        return "6dof", ({} if rotation.passthrough and rotation.max_speed_deg is None else {"rotation": rotation})
+    return "position", {}
+
+
 def rot_angle_deg(a: np.ndarray, b: np.ndarray) -> float:
     return math.degrees(math.acos(max(-1.0, min(1.0, (float(np.trace(a @ b.T)) - 1.0) / 2.0))))
 
@@ -106,7 +194,8 @@ class TickLog:
         self.rows: dict[str, list] = {k: [] for k in (
             "t", "tracker_valid", "epoch", "holding", "wrist_base", "target", "rot_target", "ee_pos", "ee_rot",
             "ee_pos_cmd", "ee_rot_cmd",
-            "q_cmd", "q_sim", "orca_wrist_cmd", "orca_wrist_sim", "flex_sensitivity", "flex_holding")}
+            "q_cmd", "q_sim", "orca_wrist_cmd", "orca_wrist_sim", "flex_sensitivity", "flex_holding",
+            "rot_input", "clutch_engaged", "homing", "reach_limited", "wall")}
 
     def __init__(self, command_pose: CommandPose) -> None:
         self.__init_rows()
@@ -130,6 +219,8 @@ class TickLog:
                 "orca_wrist_sim": math.degrees(float(data.qpos[adr])) if adr is not None else np.nan,
                 "flex_sensitivity": np.nan if wrist is None else wrist.est.sensitivity,
                 "flex_holding": True if wrist is None else wrist.est.holding,
+                "rot_input": ik.rotation_input.copy(), "clutch_engaged": ik.clutch_engaged, "homing": ik.homing,
+                "reach_limited": ik.reach_limited, "wall": walls(ik),
             }
         for k, v in row.items():
             self.rows[k].append(v)
@@ -146,6 +237,19 @@ def main() -> None:
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--socket", default=DEFAULT_SOCKET)
     parser.add_argument("--orientation", action="store_true", help="6-DoF: follow the forearm orientation too")
+    parser.add_argument("--position-first", action="store_true",
+                        help="Pick & Place: follow position, hold the hand orientation (see --rot-*)")
+    parser.add_argument("--hand-home", choices=sorted(HAND_HOMES), default=None,
+                        help="position-first home orientation (default level)")
+    parser.add_argument("--rot-gain", type=float, default=None,
+                        help="share of the forearm rotation passed on (position-first 0, 6-DoF 1)")
+    parser.add_argument("--rot-axes", default=None, help=f"comma list from {','.join(ROTATION_AXES)} (default all)")
+    parser.add_argument("--rot-deadband", type=float, default=None, help="deg of rotation ignored (soft)")
+    parser.add_argument("--rot-max-speed", type=float, default=None, help="EE rotation limit, deg/s (default 180)")
+    parser.add_argument("--workspace", type=float, nargs=6, default=None,
+                        metavar=("XLO", "XHI", "YLO", "YHI", "ZLO", "ZHI"),
+                        help="position-first box around the home, cm (default from --hand-home)")
+    parser.add_argument("--no-keys", dest="keys", action="store_false", help="no c/r/h terminal keys")
     parser.add_argument("--rokoko", action="store_true", help="Orca fingers + wrist from the Rokoko glove")
     parser.add_argument("--rokoko-port", type=int, default=None)
     parser.add_argument("--urdf-path", default=_default_urdf(), help="Orca hand URDF for retargeting")
@@ -161,6 +265,7 @@ def main() -> None:
     check_state18_policy(args.diag_accept_state18, NERO_OUTPUT, ORCA_OUTPUT)
     if args.log is not None:
         args.log = require_new(args.log, ".npz")
+    mode, ik_options = arm_options(args, parser)
     calib = TrackerCalibration.load(args.config)
     if args.rokoko:
         if args.urdf_path is None:
@@ -173,19 +278,25 @@ def main() -> None:
 
     sink = CombinedNeroOrcaSink(
         control_hz=args.control_hz, show_viewer=args.viewer, nero_output=NERO_OUTPUT, orca_output=ORCA_OUTPUT,
-        track_orientation=args.orientation, ik_target=IK_TARGET,
+        track_orientation=args.orientation, ik_target=IK_TARGET, arm_ik_options=ik_options,
     )
     sink.connect()
     sink.set_robot_frame_scale(calib.translation_scale)
     cli = VutClient(args.socket, client_name="nero_orca_sim_follow", accept_state18=args.diag_accept_state18)
     cli.start()
-    source = TrackerArmSource(cli, calib, sink, use_orientation=args.orientation)
+    source = TrackerArmSource(cli, calib, sink, use_orientation=mode != "position")
+    ik_info = sink._arm_ik
+    print(f"arm mode {mode}: workspace lo {np.round(ik_info._clamp_lo * 100, 1)} hi {np.round(ik_info._clamp_hi * 100, 1)} cm,"
+          f" rotation {ik_info._rotation}", flush=True)
 
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     actions: queue.Queue = queue.Queue(maxsize=8)
     actions.put(sink.home_position())
     threading.Thread(target=source.run, args=(stop,), name="tracker-arm", daemon=True).start()
+    if args.keys and sys.stdin.isatty():
+        print(KeyCommands.HELP, flush=True)
+        threading.Thread(target=KeyCommands(sink, stop).run, name="keys", daemon=True).start()
 
     wrist = None
     if args.rokoko:
@@ -225,7 +336,12 @@ def main() -> None:
             next_print = now + 1.0
             pose = cli.latest(serial=calib.serial or None)
             st = f"{state_label(cli.state(pose.device_id))}/{cli.tracking(pose.device_id).name}" if pose else "no tracker"
-            hold = "HOLD" if sink.arm_holding else "FOLLOW"
+            ik_state = sink._arm_ik
+            hold = ("HOME" if ik_state.homing else "CLUTCH" if not ik_state.clutch_engaged
+                    else "HOLD" if sink.arm_holding else "FOLLOW")
+            w = walls(ik_state)
+            edge = ("  WALL " + " ".join(f"{'+' if v > 0 else '-'}{n}" for v, n in zip(w, "xyz") if v)
+                    if w.any() else "") + ("  REACH" if ik_state.reach_limited else "")
             hand = ""
             if wrist is not None:
                 age = now - wrist.last_frame
@@ -246,11 +362,11 @@ def main() -> None:
                 cmd_pos, cmd_rot = command_pose(ik, np.array(sink._nero_cmd, dtype=np.float64))
                 target, rot_target = ik._target.copy(), ik.ee_rotation_target
             ik_mm, sim_mm = (float(np.linalg.norm(p - target)) * 1000 for p in (cmd_pos, ee_pos))
-            ori = (f" {rot_angle_deg(rot_target, cmd_rot):3.1f}°" if args.orientation else "")
-            ori_sim = (f" {rot_angle_deg(rot_target, ee_rot):3.1f}°" if args.orientation else "")
+            ori = (f" {rot_angle_deg(rot_target, cmd_rot):3.1f}°" if mode != "position" else "")
+            ori_sim = (f" {rot_angle_deg(rot_target, ee_rot):3.1f}°" if mode != "position" else "")
             print(f"[{st}] {hold} epoch {source.last_epoch}  wrist Δ ({dw[0]:+6.1f} {dw[1]:+6.1f} {dw[2]:+6.1f}) cm"
                   f"  EE target Δ ({dt[0]:+6.1f} {dt[1]:+6.1f} {dt[2]:+6.1f}) cm"
-                  f"  IK {ik_mm:4.1f} mm{ori}  sim {sim_mm:4.1f} mm{ori_sim}" + hand, flush=True)
+                  f"  IK {ik_mm:4.1f} mm{ori}  sim {sim_mm:4.1f} mm{ori_sim}{edge}" + hand, flush=True)
         try:
             actions.put_nowait(_SHUTDOWN)
         except queue.Full:
@@ -267,7 +383,10 @@ def main() -> None:
         if wrist is not None:
             print(f"orca wrist estimator: {wrist.est.counts}")
         if log is not None and log.rows["t"]:
-            meta = {"argv": sys.argv, "ik_target": IK_TARGET, "orientation": args.orientation,
+            meta = {"argv": sys.argv, "ik_target": IK_TARGET, "orientation": args.orientation, "mode": mode,
+                    "rotation": dataclasses.asdict(ik_info._rotation),
+                    "workspace_lo": ik_info._clamp_lo.tolist(), "workspace_hi": ik_info._clamp_hi.tolist(),
+                    "hand_home": args.hand_home or ("level" if mode == "position-first" else None),
                     "rokoko": args.rokoko, "wrist_gain": args.wrist_gain, "control_hz": args.control_hz,
                     "calibration": calib.to_dict()}
             print(f"log -> {log.save(args.log, meta)}")
