@@ -36,7 +36,7 @@ DEFAULT_MAX_SPEED_DEG = 120.0  # deg/s of Orca wrist command
 # the operator's own grasp/lift flexion (p2_mvp_pick_02: median 26 deg, 14 % pinned at the +35 limit
 # while carrying) stacked on top to 70-80 deg below horizontal. A soft deadband keeps a relaxed
 # wrist (+-10 deg of drift) at the Orca neutral; beyond it 0.6 deg per deg, flexion capped at +20
-# (hand at most 65 deg down).
+# (hand at most 50 deg down with down30, 65 with down45).
 POSITION_FIRST_WRIST = {"gain": 0.6, "deadband_deg": 10.0, "max_flex_deg": 20.0}
 
 

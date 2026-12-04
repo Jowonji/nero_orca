@@ -199,9 +199,14 @@ class HandHome:
 # 2026-12-04 (MVP): the z floors now come from the live TableGuard, not from a worst-case hand pose
 # (M1b: the old -9 cm level floor kept the fingertips 13 cm over the table). Reach study with the
 # table guard: level fingertips stop 5.2 cm up (the thumb touches first); 45 deg down reaches
-# 1.7 cm at fingertip radius 0.47-0.76 m, so down45 is the position-first default.
+# 1.7 cm at fingertip radius 0.47-0.76 m, 30 deg down 2.5 cm at 0.49-0.79 m.
+# Default down30 (p2_mvp_pick_03): down45 plus sim sag (arm +3 deg, Orca wrist +4 deg) put the hand
+# ~51 deg down and felt pitched forward. Replaying that run, down30 reaches the table as well
+# (fingers to -0.5 cm, reach-limited 3.7 % vs 7.3 %), the hand sits 28 deg down at home and a
+# multi-finger grasp lifts and places the cube; a thumb-index pinch only works with down45.
 HAND_HOMES: dict[str, HandHome] = {
     "level": HandHome("level", 90.0, (-0.10, -0.25, -0.25), (0.10, 0.25, 0.20), validated=False),
+    "down30": HandHome("down30", 120.0, (-0.12, -0.25, -0.25), (0.15, 0.25, 0.10), validated=False),
     "down45": HandHome("down45", 135.0, (-0.12, -0.25, -0.25), (0.15, 0.25, 0.10), validated=False),
 }
 
@@ -223,7 +228,7 @@ class TableGuard:
 FINGER_BODY_TAGS = ("-PP_", "FingerTip", "T-DP_")
 
 
-def position_first_options(home: str = "down45", rotation: RotationShaping | None = None,
+def position_first_options(home: str = "down30", rotation: RotationShaping | None = None,
                            workspace: tuple | None = None, table: TableGuard | None = None) -> dict:
     """NeroArmIK keyword arguments for position-first (use with ik_target="wrist_axis")."""
     if home not in HAND_HOMES:
@@ -519,7 +524,7 @@ class NeroArmIK:
             raise ValueError("pick_place has its own box and speed limits")
         self._model = model
         self._pick_pitch = PICK_PITCH if pick_pitch_deg is None else math.radians(pick_pitch_deg)
-        self._reach = _reach_tables(self._pick_pitch)
+        self._reach = _reach_tables(self._pick_pitch) if pick_place else None  # pick-mode radius tables
         self._lateral_sign = -1.0 if mirror_lateral else 1.0
         self._orient = bool(track_orientation)
         # Camera convention (x right, y down, z away) -> robot (X back, Y, Z up); det may be -1

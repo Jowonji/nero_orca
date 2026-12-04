@@ -179,7 +179,7 @@ class WorkspaceReachTest(Base):
 
     def test_table_guard_stops_the_arm_and_lets_fingers_touch(self) -> None:
         """Driving far below the table: protected parts keep the clearance, finger segments stop
-        within finger_clearance; down45 brings the fingertips onto the table."""
+        within finger_clearance; down30 and down45 bring the fingertips onto the table."""
         guard = arm_ik.TableGuard()
         finger_low = {}
         for name in HAND_HOMES:
@@ -191,7 +191,8 @@ class WorkspaceReachTest(Base):
             self.assertGreaterEqual(low_p, guard.z + guard.clearance - 1e-6, name)
             self.assertGreaterEqual(low_f, guard.z + guard.finger_clearance - 1e-6, name)
             finger_low[name] = low_f
-        self.assertLess(finger_low["down45"], 0.0)  # fingers reach the table (touch allowed)
+        for name in ("down30", "down45"):
+            self.assertLess(finger_low[name], 0.0, name)  # fingers reach the table (touch allowed)
 
     def test_table_guard_follows_the_live_hand_and_the_actual_arm(self) -> None:
         """Curled fingers (live Orca state) let the arm go lower; an arm hanging below its command
@@ -389,7 +390,7 @@ class SimFollowCliTest(unittest.TestCase):
         self.assertEqual(mode, "position-first")
         self.assertEqual(opts["rotation"], RotationShaping(gain=0.0))
         self.assertTrue(opts["reach_guard"] and opts["track_orientation"])
-        self.assertEqual(opts["pick_pitch_deg"], 135.0)  # down45 is the default home
+        self.assertEqual(opts["pick_pitch_deg"], 120.0)  # down30 is the default home
         self.assertEqual(opts["table"], arm_ik.TableGuard())
         _, opts = self.parse("--position-first", "--rot-gain", "0.5", "--rot-axes", "roll", "--rot-deadband", "5",
                              "--rot-max-speed", "60", "--workspace", "-5", "10", "-20", "20", "-5", "15")

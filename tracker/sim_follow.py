@@ -200,7 +200,7 @@ def arm_options(args, parser) -> tuple[str, dict]:
         if args.workspace is not None:
             c = np.array(args.workspace, dtype=np.float64) / 100.0
             workspace = ((c[0], c[2], c[4]), (c[1], c[3], c[5]))
-        return "position-first", position_first_options(args.hand_home or "down45", rotation, workspace)
+        return "position-first", position_first_options(args.hand_home or "down30", rotation, workspace)
     if args.orientation:
         return "6dof", ({} if rotation.passthrough and rotation.max_speed_deg is None else {"rotation": rotation})
     return "position", {}
@@ -273,7 +273,7 @@ def main() -> None:
     parser.add_argument("--position-first", action="store_true",
                         help="Pick & Place: follow position, hold the hand orientation (see --rot-*)")
     parser.add_argument("--hand-home", choices=sorted(HAND_HOMES), default=None,
-                        help="position-first home orientation (default down45)")
+                        help="position-first home orientation (default down30; down45 tilts 15 deg further)")
     parser.add_argument("--rot-gain", type=float, default=None,
                         help="share of the forearm rotation passed on (position-first 0, 6-DoF 1)")
     parser.add_argument("--rot-axes", default=None, help=f"comma list from {','.join(ROTATION_AXES)} (default all)")
@@ -433,7 +433,7 @@ def main() -> None:
             meta = {"argv": sys.argv, "ik_target": IK_TARGET, "orientation": args.orientation, "mode": mode,
                     "rotation": dataclasses.asdict(ik_info._rotation),
                     "workspace_lo": ik_info._clamp_lo.tolist(), "workspace_hi": ik_info._clamp_hi.tolist(),
-                    "hand_home": args.hand_home or ("down45" if mode == "position-first" else None), "scene": args.scene,
+                    "hand_home": args.hand_home or ("down30" if mode == "position-first" else None), "scene": args.scene,
                     "rokoko": args.rokoko, "wrist_gain": wrist_opts["gain"], "wrist": wrist_opts, "control_hz": args.control_hz,
                     "calibration": calib.to_dict()}
             print(f"log -> {log.save(args.log, meta)}")
