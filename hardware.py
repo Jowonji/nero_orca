@@ -75,7 +75,7 @@ class PyAgxNero:
         self._feedback_ts: float | None = None
         self._feedback_seen = 0.0
 
-    def connect(self) -> None:
+    def _create_robot(self):
         from pyAgxArm import AgxArmFactory, ArmModel, NeroFW, create_agx_arm_config
 
         cfg = create_agx_arm_config(
@@ -84,7 +84,10 @@ class PyAgxNero:
             interface=self._interface,
             channel=self._channel,
         )
-        self._robot = AgxArmFactory.create_arm(cfg)
+        return AgxArmFactory.create_arm(cfg)
+
+    def connect(self) -> None:
+        self._robot = self._create_robot()
         self._robot.connect()
         deadline = time.monotonic() + NERO_CONNECT_TIMEOUT
         while self.read_q() is None:
@@ -333,6 +336,180 @@ class OrcaOutput:
     def close(self) -> None:
         if self._device is not None and self.hardware:
             self._device.close()
+
+
+class ReadOnlyViolation(RuntimeError):
+    """A read-only device was asked to write to the hardware bus."""
+
+
+def _refuse(what: str):
+    def refuse(*_a, **_k):
+        raise ReadOnlyViolation(f"read-only: {what} refused")
+    return refuse
+
+
+def lock_can_writes(robot) -> None:
+    """Block every CAN transmit of a pyAgxArm driver: its single send funnel (``comm.send``) and, once
+    open, the python-can bus itself. Receiving (joint feedback) is untouched."""
+    ctx = robot._ctx
+    comm = ctx.get_comm() or ctx.init_comm()
+    if comm is None:
+        raise RuntimeError("pyAgxArm comm not available")
+    comm.send = _refuse("CAN send")
+    bus = getattr(comm, "send_bus", None)
+    if bus is not None:
+        bus.send = _refuse("CAN bus send")
+
+
+FEETECH_READ_INSTRUCTIONS = frozenset({1, 2, 130})  # PING, READ, SYNC_READ
+
+
+def lock_feetech_writes(port_handler) -> None:
+    """Only Feetech PING / READ / SYNC_READ packets may leave the serial port; anything else (WRITE,
+    REG_WRITE, ACTION, SYNC_WRITE, RESET, offset calibration, malformed) is refused before any byte
+    is written. Applied at the port, so it holds for every orca_core / SDK call path."""
+    write = port_handler.writePort
+
+    def guarded(packet):
+        pkt = bytes(packet)
+        if len(pkt) < 5 or pkt[0] != 0xFF or pkt[1] != 0xFF or pkt[4] not in FEETECH_READ_INSTRUCTIONS:
+            raise ReadOnlyViolation(f"read-only: Feetech packet {pkt[:6].hex()} refused")
+        return write(packet)
+
+    port_handler.writePort = guarded
+
+
+def _strict_feetech_positions(client) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Present positions by per-motor READ; a failed read is NaN (the SDK's own read leaves 0 and only
+    logs, which would look like a valid pose). Velocity / current are not read (zeros)."""
+    from orca_core.hardware.feetech import COMM_SUCCESS, SMS_STS_PRESENT_POSITION_L
+
+    n = len(client.motor_ids)
+    pos = np.full(n, np.nan, dtype=np.float64)
+    for i, motor_id in enumerate(client.motor_ids):
+        raw, result, error = client.packet_handler.read2ByteTxRx(motor_id, SMS_STS_PRESENT_POSITION_L)
+        if result == COMM_SUCCESS and error == 0:
+            pos[i] = client._normalize_position(client.packet_handler.scs_tohost(raw, 15)) * client.pos_scale
+    return pos, np.zeros(n), np.zeros(n)
+
+
+class ReadOnlyAgxNero(PyAgxNero):
+    """Nero for shadow / mirror (H1, H2): CAN transmit is blocked in the SDK before connecting, so no
+    enable, mode, speed or motion frame can be sent; joint feedback is read as usual."""
+
+    def connect(self) -> None:
+        robot = self._create_robot()
+        lock_can_writes(robot)
+        self._robot = robot  # close() can disconnect after a partial connect
+        robot.connect()
+        lock_can_writes(robot)  # the bus exists now
+        deadline = time.monotonic() + NERO_CONNECT_TIMEOUT
+        while self.read_q() is None:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"no Nero joint feedback on {self._interface}:{self._channel} "
+                                   f"within {NERO_CONNECT_TIMEOUT:.0f}s")
+            time.sleep(0.05)
+        logger.info("Nero connected READ-ONLY on %s:%s (CAN transmit blocked)", self._interface, self._channel)
+
+    def enable(self, speed_percent: int) -> None:
+        raise ReadOnlyViolation("read-only Nero: enable refused")
+
+    def send_q(self, q: np.ndarray) -> None:
+        raise ReadOnlyViolation("read-only Nero: send_q refused")
+
+    def close(self) -> None:
+        robot, self._robot = self._robot, None
+        if robot is not None:
+            try:
+                robot.disconnect()  # stops the reader threads, closes the bus (no frame sent)
+            except Exception:
+                logger.exception("read-only Nero disconnect failed")
+
+
+class ReadOnlyOrcaHand:
+    """Orca hand for shadow / mirror (H1, H2), Feetech only. ``OrcaHand.connect`` is not used: its
+    Feetech client writes the servo mode and enables torque on connect, may pick another port and
+    rewrite config.yaml, and its disconnect / ``__del__`` / atexit hook disable torque. Here the port
+    is opened directly with every non-read packet refused, positions are read with one sync read, and
+    close only closes the port."""
+
+    @staticmethod
+    def check_config(model_path: str | None):
+        """The hand config this driver accepts, checked without opening anything: Feetech, every
+        motor's calibration limits present. Returns the ``OrcaHandConfig``; raises ReadOnlyViolation."""
+        from orca_core import OrcaHandConfig
+        from orca_core.calibration import CalibrationResult
+
+        cfg = OrcaHandConfig.from_config_path(config_path=model_path)
+        calib = CalibrationResult.from_calibration_path(cfg.calibration_path, cfg.motor_ids)
+        if any(None in limits for limits in calib.motor_limits_dict.values()):
+            # OrcaHand's constructor would rewrite calibration.yaml (calibrated: False)
+            raise ReadOnlyViolation(f"Orca calibration incomplete ({cfg.calibration_path}): read-only refused")
+        if cfg.motor_type != "feetech":
+            raise ReadOnlyViolation(f"read-only Orca supports feetech only, got {cfg.motor_type!r} ({cfg.config_path})")
+        return cfg
+
+    def __init__(self, model_path: str | None = None) -> None:
+        from unittest import mock
+
+        from orca_core import OrcaHand
+        from orca_core import hardware_hand
+
+        self.check_config(model_path)
+        with mock.patch.object(hardware_hand, "update_yaml", _refuse("orca_core config/calibration write")):
+            self._hand = OrcaHand(model_path)
+        self.config = self._hand.config
+        self._client = None
+
+    def _open_port(self, port_handler) -> bool:
+        return port_handler.openPort()
+
+    def connect(self) -> None:
+        if self.config.motor_type != "feetech":
+            raise ReadOnlyViolation(f"read-only Orca supports feetech only, got {self.config.motor_type!r}")
+        from orca_core.hardware.feetech import sms_sts
+        from orca_core.hardware.feetech_client import FeetechClient
+
+        client = FeetechClient(self.config.motor_ids, self.config.port, self.config.baudrate)
+        FeetechClient.OPEN_CLIENTS.discard(client)  # no atexit disconnect (torque write)
+        lock_feetech_writes(client.port_handler)
+        client.port_handler.baudrate = client.baudrate
+        if not self._open_port(client.port_handler):
+            raise OSError(f"failed to open Orca port {client.port_name}")
+        client.packet_handler = sms_sts(client.port_handler)
+        client._connected = True
+        client.read_pos_vel_cur = lambda c=client: _strict_feetech_positions(c)
+        self._client = client
+        if not self._hand.calibrated:
+            logger.warning("Orca hand NOT calibrated: read-only joint readings are unreliable")
+        logger.info("Orca hand connected READ-ONLY on %s (non-read packets blocked)", client.port_name)
+
+    def read_deg(self) -> dict[str, float]:
+        # The client is attached only while reading: otherwise OrcaHand.disconnect() / __del__ would
+        # reach it and retry a (refused) torque-off forever (the SDK's set_torque_enabled retries=-1).
+        if self._client is None:
+            raise RuntimeError("read-only Orca not connected")
+        self._hand._motor_client = self._client
+        try:
+            return dict(self._hand.get_joint_position().as_dict())
+        finally:
+            self._hand._motor_client = None
+
+    def enable(self) -> None:
+        raise ReadOnlyViolation("read-only Orca: enable refused")
+
+    def send_deg(self, positions: object, num_steps: int = 1) -> None:
+        raise ReadOnlyViolation("read-only Orca: send_deg refused")
+
+    def close(self) -> None:
+        client, self._client = self._client, None
+        self._hand._motor_client = None  # OrcaHand.__del__ -> disconnect() stays a no-op
+        if client is not None:
+            client._connected = False
+            try:
+                client.port_handler.closePort()
+            except Exception:
+                logger.exception("Orca read-only port close failed")
 
 
 class FakeNero:

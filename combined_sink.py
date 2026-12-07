@@ -51,6 +51,8 @@ from hardware import (
     OrcaDevice,
     OrcaOutput,
     PyAgxNero,
+    ReadOnlyAgxNero,
+    ReadOnlyOrcaHand,
 )
 from limits import REST_QPOS, apply_rest_pose, nero_ctrl, step_nero
 from orca_teleop.cameras import CameraManager, OpenCVCameraConfig
@@ -174,10 +176,21 @@ class CombinedNeroOrcaSink(RecordableSink):
         track_orientation: bool = False,
         ik_target: str = "carpals",
         arm_ik_options: dict | None = None,
+        home_on_connect: bool = True,
+        kinematic_hand_mirror: bool = False,
+        hand_before_arm: bool = False,
     ) -> None:
         """``arm_ik_options``: extra ``NeroArmIK`` keyword arguments (rotation shaping, workspace,
         reach guard, speed limits; e.g. ``arm_ik.position_first_options()``), which may also set
-        ``track_orientation`` / ``pick_pitch_deg``."""
+        ``track_orientation`` / ``pick_pitch_deg``.
+        ``home_on_connect=False``: ``connect`` never moves the arm; with a hardware Nero the command
+        starts at the arm's own joint feedback (no feedback → ``connect`` fails).
+        ``kinematic_hand_mirror``: with a hardware Orca, the mirror's hand joints are set to the hand
+        feedback (like the arm) instead of following it through physics, so the arm IK's table guard
+        sees the real hand pose. Shadow devices default to the SDK-level read-only drivers.
+        ``hand_before_arm``: connect a hardware Orca first and require a complete, finite first
+        reading before the Nero is connected (and, in real mode, enabled); the legacy order is
+        Nero first."""
         self._scene_xml = Path(scene_xml) if scene_xml is not None else SCENE_XML
         self._camera_config = camera_config or SimCameraConfig(
             name="frontal", width=RECORD_WIDTH, height=RECORD_HEIGHT, shadows=False
@@ -191,14 +204,19 @@ class CombinedNeroOrcaSink(RecordableSink):
         self._track_orientation = bool(track_orientation)
         self._ik_target = str(ik_target)
         self._arm_ik_options = dict(arm_ik_options or {})
+        self._home_on_connect = bool(home_on_connect)
+        self._kinematic_hand = bool(kinematic_hand_mirror)
+        self._hand_before_arm = bool(hand_before_arm)
+        self.hand_send_enabled = True  # False: Orca commands are not sent (the mirror still follows)
         self._orca_wrist_override: float | None = None
         self._home_q = np.array(REST_QPOS, dtype=np.float64)
         if nero_output != "sim" and nero_device is None:
-            nero_device = PyAgxNero(channel=nero_can)
+            nero_device = (ReadOnlyAgxNero if nero_output == "shadow" else PyAgxNero)(channel=nero_can)
         if orca_output != "sim" and orca_device is None:
             # Default to the same v2 config the combined MJCF is built from (orca_core's
             # own default may be v1, whose joint ids do not match the model).
-            orca_device = OrcaCoreHand(orca_model_path or str(_orca_core_config_path("right")))
+            orca_cls = ReadOnlyOrcaHand if orca_output == "shadow" else OrcaCoreHand
+            orca_device = orca_cls(orca_model_path or str(_orca_core_config_path("right")))
         self._nero = NeroOutput(nero_output, nero_device, nero_speed_percent)
         self._orca = OrcaOutput(orca_output, orca_device)
         self._lock = threading.RLock()
@@ -215,6 +233,7 @@ class CombinedNeroOrcaSink(RecordableSink):
         self._retarget_model_path: str | None = None
         self._orca_joint_ids: list[str] = []
         self._orca_qpos_adr: dict[str, int] = {}
+        self._orca_jnt_id: dict[str, int] = {}
         self._orca_act_id: dict[str, int] = {}
         self._nero_act_id: list[int] = []
         self._nero_qpos_adr: list[int] = []
@@ -274,9 +293,22 @@ class CombinedNeroOrcaSink(RecordableSink):
         self._nero_cmd = self._home_q.copy()
         self._last_hand = self.home_position()
 
-        self._nero.connect()
-        self._orca.connect()
-        self._nero.move_home(self._home_q)
+        if self._hand_before_arm:
+            self._orca.connect()
+            if self._orca.hardware:
+                deg = self._orca.deg or {}
+                bad = [j for j in self._orca_joint_ids
+                       if deg.get(j) is None or not math.isfinite(float(deg[j]))]
+                if bad:
+                    raise RuntimeError(f"no complete Orca feedback at connect (missing/NaN: {bad}): Nero not connected")
+            self._nero.connect()
+        else:
+            self._nero.connect()
+            self._orca.connect()
+        if self._home_on_connect:
+            self._nero.move_home(self._home_q)
+        elif self._nero.hardware:
+            self._adopt_nero_feedback()
         self._settle(0.5)
 
         self._renderer = mujoco.Renderer(
@@ -315,6 +347,22 @@ class CombinedNeroOrcaSink(RecordableSink):
             self._nero.mode,
             self._orca.mode,
         )
+
+    def _adopt_nero_feedback(self) -> None:
+        """Start from where the real arm is: command = feedback, IK target = its pose (no home move)."""
+        import mujoco
+
+        q = self._nero.refresh()
+        if q is None or not self._nero.feedback_fresh():
+            raise RuntimeError("no fresh Nero joint feedback: refusing to start without the arm's pose")
+        with self._lock:
+            for adr, v in zip(self._nero_qpos_adr, q):
+                self._data.qpos[adr] = v
+            mujoco.mj_forward(self._model, self._data)
+            self._arm_ik.adopt_pose(self._data, q)
+            self._nero_cmd = np.array(q, dtype=np.float64)
+        logger.info("Nero start pose taken from feedback (no home move): %s deg",
+                    np.round(np.degrees(q), 1).tolist())
 
     # ------------------------------------------------------------------ viewer
 
@@ -426,6 +474,7 @@ class CombinedNeroOrcaSink(RecordableSink):
             orca_ids.append(config_id)
             self._orca_act_id[config_id] = i
             self._orca_qpos_adr[config_id] = int(model.jnt_qposadr[jnt_id])
+            self._orca_jnt_id[config_id] = jnt_id
 
         if unmapped:
             raise ValueError(f"combined-model Orca actuators have no orca_core id: {unmapped}")
@@ -646,7 +695,9 @@ class CombinedNeroOrcaSink(RecordableSink):
                 self._data.ctrl[aid] = math.radians(self._wrist_deg())
                 continue
             deg = positions_deg.get(jid)
-            self._data.ctrl[aid] = math.radians(float(deg or 0.0))
+            if deg is None:
+                continue  # not read this time: keep the last control
+            self._data.ctrl[aid] = math.radians(float(deg))
 
     def dispatch_action(self, action: OrcaJointPositions) -> None:
         assert self._model is not None and self._data is not None
@@ -656,7 +707,8 @@ class CombinedNeroOrcaSink(RecordableSink):
             if self._arm_ik is not None:
                 self._nero_cmd = self._arm_ik.solve(self._data, self._wrist_positions.snapshot())
             self._nero.send(self._nero_cmd)
-            self._orca.send(self._hand_command(action))
+            if self.hand_send_enabled:
+                self._orca.send(self._hand_command(action))
         # Hardware reads (Orca serial ~40 ms) stay outside the lock so the recorder's
         # get_observation() is not starved by the back-to-back teleop loop.
         self._nero.refresh()
@@ -695,7 +747,14 @@ class CombinedNeroOrcaSink(RecordableSink):
 
         nero_q = self._nero.q
         hand = self._orca.deg if self._orca.hardware else (self._last_hand or self.home_position()).data
+        if self._orca.hardware and hand:
+            # a failed joint read (NaN) must not reach the mirror: that joint keeps its last valid pose
+            hand = {j: v for j, v in hand.items() if v is not None and math.isfinite(float(v))}
         self._write_hand_ctrl(hand or {}, force_wrist=not self._orca.hardware)
+        kinematic_hand = self._kinematic_hand and self._orca.hardware and bool(hand)
+        if kinematic_hand:  # joints without a valid reading stay exactly where they were
+            hand_rad = {jid: (math.radians(float(hand[jid])) if jid in hand else float(self._data.qpos[adr]))
+                        for jid, adr in self._orca_qpos_adr.items()}
         for k in range(nstep):
             if self._nero.hardware:
                 target = nero_q if nero_q is not None else prev_cmd
@@ -708,7 +767,11 @@ class CombinedNeroOrcaSink(RecordableSink):
                 for adr, dof, q in zip(self._nero_qpos_adr, self._nero_dof_adr, nero_q):
                     self._data.qpos[adr] = q
                     self._data.qvel[dof] = 0.0
-        if self._nero.hardware:
+            if kinematic_hand:
+                for jid, adr in self._orca_qpos_adr.items():
+                    self._data.qpos[adr] = hand_rad[jid]
+                    self._data.qvel[self._model.jnt_dofadr[self._orca_jnt_id[jid]]] = 0.0
+        if self._nero.hardware or kinematic_hand:
             mujoco.mj_forward(self._model, self._data)
 
     def run_loop(

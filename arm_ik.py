@@ -789,6 +789,37 @@ class NeroArmIK:
         self._homing = False
         self.reach_limited = False
 
+    def adopt_pose(self, data, q: np.ndarray) -> None:
+        """Take ``q`` (e.g. real joint feedback) as the current command without moving the arm: the
+        target and orientation become its pose, the input re-anchors on the next sample. Used instead
+        of a home move when the arm starts wherever it is (``tracker.real_follow``). The workspace box
+        stays around the home (``capture_rest_ee``)."""
+        import mujoco
+
+        q = np.asarray(q, dtype=np.float64).reshape(7)
+        if not np.all(np.isfinite(q)):
+            raise ValueError(f"adopt_pose needs finite joint angles, got {q}")
+        fk = self._fk_data
+        fk.qpos[:] = data.qpos
+        fk.qpos[:7] = q
+        mujoco.mj_kinematics(self._model, fk)
+        pos, rot = self.ee_pose(fk)
+        self._q = q.copy()
+        self._target, self._anchor_ee = pos.copy(), pos.copy()
+        self._rot_target, self._rot_accepted, self._anchor_rot = rot.copy(), rot.copy(), rot.copy()
+        self._origin = None
+        self._rot_origin = None
+        self._rot_filter.reset()
+        self._image_filter.reset()
+        self._metric_filter.reset()
+        self._last_solve = None
+        self._epoch = None
+        self._hold_until = 0.0
+        self._homing = False
+        self.reach_limited = False
+        self._table_now = (math.inf, math.inf)
+        self._table_offset = (0.0, 0.0)
+
     @property
     def holding(self) -> bool:
         """True while the arm is held: no anchor yet / input lost / clutch open / homing, or the

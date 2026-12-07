@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Mirror the real Nero arm / Orca hand in the MuJoCo viewer (read-only).
 
-Nothing is enabled or commanded. Use it to check that model and robot agree:
+Nothing is enabled or commanded, enforced in the SDKs: shadow uses ``hardware.ReadOnlyAgxNero``
+(CAN transmit blocked) and ``hardware.ReadOnlyOrcaHand`` (only Feetech PING/READ/SYNC_READ packets
+leave the port; no torque/mode/config write on connect, close or error). The Orca needs a calibrated
+Feetech config, e.g. ``--orca-model-path config/orcahand_right/config.yaml``; anything else is refused
+before connecting. Use it to check that model and robot agree:
 move the arm by hand (or with its own tools) and compare the viewer. The
 translucent ghost shows the rest pose, and the terminal prints real − rest per
 joint. A joint that moves the wrong way needs ``NERO_JOINT_SIGN`` in
@@ -53,7 +57,7 @@ def _print_table(sink: CombinedNeroOrcaSink, show_hand: bool) -> None:
     print("\n".join(lines) + "\n", flush=True)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--nero", choices=["shadow", "sim"], default="shadow")
     parser.add_argument("--orca", choices=["shadow", "sim"], default="shadow")
@@ -61,7 +65,7 @@ def main() -> None:
     parser.add_argument("--orca-model-path", default=None, help="orca_core hand model dir")
     parser.add_argument("--print-hz", type=float, default=2.0)
     parser.add_argument("--fake", action="store_true", help="fake devices, no hardware needed")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     nero_device = orca_device = None
@@ -79,13 +83,12 @@ def main() -> None:
         orca_device=orca_device if args.orca != "sim" else None,
         show_viewer=True,
     )
-    sink.connect()
-    if not sink.viewer_running:
-        sink.close()
-        raise SystemExit("MuJoCo viewer did not open (DISPLAY set?)")
-    print("Mirroring real joints (read-only). Close the viewer or Ctrl+C to stop.\n")
     period = 1.0 / max(args.print_hz, 0.1)
-    try:
+    try:  # close() also after a partial connect: it releases what was opened, writes nothing
+        sink.connect()
+        if not sink.viewer_running:
+            raise SystemExit("MuJoCo viewer did not open (DISPLAY set?)")
+        print("Mirroring real joints (read-only). Close the viewer or Ctrl+C to stop.\n")
         while sink.viewer_running:
             sink.refresh()
             _print_table(sink, show_hand=args.orca != "sim")
