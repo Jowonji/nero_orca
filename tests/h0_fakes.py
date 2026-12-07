@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import atexit
 import shutil
 import tempfile
 import threading
@@ -24,24 +25,55 @@ NERO_FEEDBACK_IDS = frozenset({0x2A5, 0x2A6, 0x2A7, 0x2A9})
 FEETECH_READ = 2
 PRESENT_POSITION_L = 56
 
-_TMP: tempfile.TemporaryDirectory | None = None
+_TMP: str | None = None
 
 
 def hand_config_path() -> str:
     global _TMP
     if _TMP is None:
-        _TMP = tempfile.TemporaryDirectory(prefix="h0_hand_")
-        shutil.copytree(Path(__file__).resolve().parents[1] / "config" / "orcahand_right", Path(_TMP.name) / "hand")
-    return str(Path(_TMP.name) / "hand" / "config.yaml")
+        _TMP = tempfile.mkdtemp(prefix="h0_hand_")
+        atexit.register(cleanup_hand_config)  # explicit removal, no implicit-cleanup ResourceWarning at exit
+        shutil.copytree(Path(__file__).resolve().parents[1] / "config" / "orcahand_right", Path(_TMP) / "hand")
+    return str(Path(_TMP) / "hand" / "config.yaml")
+
+
+def cleanup_hand_config() -> None:
+    """Remove the temporary hand config copy; the next ``hand_config_path()`` recreates it."""
+    global _TMP
+    if _TMP is not None:
+        shutil.rmtree(_TMP, ignore_errors=True)
+        _TMP = None
+
+
+def calibrated_mid_ticks() -> dict[int, int]:
+    """Per-motor present-position register value at the middle of the repository hand's calibrated
+    motor range (read-only), i.e. a reading the SDK converts to a valid joint angle."""
+    import yaml
+
+    calib = Path(__file__).resolve().parents[1] / "config" / "orcahand_right" / "calibration.yaml"
+    limits = yaml.safe_load(calib.read_text())["motor_limits"]
+    return {int(m): int(round((lo + hi) / 2 * 4096 / (2 * np.pi))) for m, (lo, hi) in limits.items()}
+
+
+def register(rad: float) -> int:
+    """Feetech present-position register for ``rad``: 4096 ticks/turn, bit 15 = sign (``scs_tohost(…, 15)``)."""
+    ticks = int(round(rad * 4096 / (2 * np.pi)))
+    return ticks if ticks >= 0 else 0x8000 | -ticks
 
 
 class ServoSerial:
-    def __init__(self, raw: int = 2048, silent=()) -> None:
+    """``raw``: one register value for every servo (legacy); default: each motor at the middle of its
+    calibrated range. ``raws``: per-id register values on top."""
+
+    def __init__(self, raw: int | None = None, silent=(), raws: dict[int, int] | None = None) -> None:
         self.written: list[bytes] = []
         self.is_open = True
-        self.raw = int(raw)
+        self.raw = None if raw is None else int(raw)
+        self.raws = calibrated_mid_ticks() if raw is None else {}
+        self.raws.update(raws or {})
         self.silent = set(silent)
         self.silent_all = False
+        self.close_calls = 0
         self._rx = bytearray()
 
     @property
@@ -53,7 +85,8 @@ class ServoSerial:
         self.written.append(pkt)
         if (len(pkt) >= 8 and pkt[4] == FEETECH_READ and pkt[5] == PRESENT_POSITION_L
                 and not self.silent_all and pkt[2] not in self.silent):
-            body = [pkt[2], 4, 0, self.raw & 0xFF, (self.raw >> 8) & 0xFF]
+            value = self.raws.get(pkt[2], self.raw if self.raw is not None else 2048)
+            body = [pkt[2], 4, 0, value & 0xFF, (value >> 8) & 0xFF]
             self._rx += bytes([0xFF, 0xFF, *body, (~sum(body)) & 0xFF])
         return len(pkt)
 
@@ -69,6 +102,7 @@ class ServoSerial:
         pass
 
     def close(self) -> None:
+        self.close_calls += 1
         self.is_open = False
 
     def instructions(self) -> set[int]:
@@ -158,6 +192,7 @@ class VirtualReadOnlyNero(ReadOnlyAgxNero):
         super().__init__(channel=channel, interface="virtual")
         self.connected = False
         self.closed = False
+        self.close_calls = 0
         VirtualReadOnlyNero.instances.append(self)
 
     def connect(self) -> None:
@@ -166,6 +201,7 @@ class VirtualReadOnlyNero(ReadOnlyAgxNero):
 
     def close(self) -> None:
         self.closed = True
+        self.close_calls += 1
         super().close()
 
 

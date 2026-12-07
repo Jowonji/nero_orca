@@ -53,6 +53,7 @@ from hardware import (
     PyAgxNero,
     ReadOnlyAgxNero,
     ReadOnlyOrcaHand,
+    format_orca_issue,
 )
 from limits import REST_QPOS, apply_rest_pose, nero_ctrl, step_nero
 from orca_teleop.cameras import CameraManager, OpenCVCameraConfig
@@ -79,6 +80,10 @@ VIEWER_PLACE_TIMEOUT_S = 5.0
 VIEWER_LEFT_X = 680  # right of the 640 px webcam preview at x=20 (orca_teleop publisher)
 GHOST_RGBA = np.array([0.2, 0.8, 1.0, 0.25], dtype=np.float32)
 HOME_HAND_STEPS = 50
+
+
+class HandFeedbackInvalid(RuntimeError):
+    """Strict hand feedback: the hardware Orca reading at connect is not a complete, valid pose."""
 
 
 def _orca_core_config_path(hand: str = "right") -> Path:
@@ -179,6 +184,7 @@ class CombinedNeroOrcaSink(RecordableSink):
         home_on_connect: bool = True,
         kinematic_hand_mirror: bool = False,
         hand_before_arm: bool = False,
+        strict_hand_feedback: bool = False,
     ) -> None:
         """``arm_ik_options``: extra ``NeroArmIK`` keyword arguments (rotation shaping, workspace,
         reach guard, speed limits; e.g. ``arm_ik.position_first_options()``), which may also set
@@ -190,7 +196,11 @@ class CombinedNeroOrcaSink(RecordableSink):
         sees the real hand pose. Shadow devices default to the SDK-level read-only drivers.
         ``hand_before_arm``: connect a hardware Orca first and require a complete, finite first
         reading before the Nero is connected (and, in real mode, enabled); the legacy order is
-        Nero first."""
+        Nero first.
+        ``strict_hand_feedback`` (read-only mirror): a hardware Orca reading must be complete and valid
+        or it is never shown as the real hand. ``connect`` raises ``HandFeedbackInvalid`` before the
+        viewer opens (no default hand pose on screen); a later invalid reading (any joint: failed read,
+        out of range) is not applied to the mirror, stops the viewer and sets ``hand_feedback_error``."""
         self._scene_xml = Path(scene_xml) if scene_xml is not None else SCENE_XML
         self._camera_config = camera_config or SimCameraConfig(
             name="frontal", width=RECORD_WIDTH, height=RECORD_HEIGHT, shadows=False
@@ -207,6 +217,8 @@ class CombinedNeroOrcaSink(RecordableSink):
         self._home_on_connect = bool(home_on_connect)
         self._kinematic_hand = bool(kinematic_hand_mirror)
         self._hand_before_arm = bool(hand_before_arm)
+        self._strict_hand = bool(strict_hand_feedback)
+        self.hand_feedback_error: str | None = None  # strict mode: why the mirror stopped
         self.hand_send_enabled = True  # False: Orca commands are not sent (the mirror still follows)
         self._orca_wrist_override: float | None = None
         self._home_q = np.array(REST_QPOS, dtype=np.float64)
@@ -224,7 +236,9 @@ class CombinedNeroOrcaSink(RecordableSink):
         self._data: Any = None
         self._renderer: Any = None
         self._record_camera: Any = None
-        self._viewer: Any = None
+        self._viewer: Any = None  # kept until close() so the window is always closed exactly once
+        self._viewer_ended = False  # the window was closed by the user or its loop stopped on an error
+        self.viewer_error: BaseException | None = None  # viewer-thread exception, for the main thread
         self._viewer_data: Any = None
         self._ghost_data: Any = None
         self._viewer_thread: threading.Thread | None = None
@@ -253,6 +267,11 @@ class CombinedNeroOrcaSink(RecordableSink):
     @property
     def output_modes(self) -> dict[str, str]:
         return {"nero": self._nero.mode, "orca": self._orca.mode}
+
+    @property
+    def orca_readback_issues(self) -> dict[str, dict]:
+        """Joints of the last hardware Orca reading that are not a valid pose (read-only driver)."""
+        return self._orca.readback_issues
 
     def connect(self) -> None:
         import mujoco
@@ -305,6 +324,10 @@ class CombinedNeroOrcaSink(RecordableSink):
         else:
             self._nero.connect()
             self._orca.connect()
+        if self._strict_hand:
+            problem = self._hand_feedback_problem()
+            if problem:  # before _settle / the viewer: nothing has drawn the hand yet
+                raise HandFeedbackInvalid(f"Orca readback INVALID at connect: {problem}")
         if self._home_on_connect:
             self._nero.move_home(self._home_q)
         elif self._nero.hardware:
@@ -385,6 +408,8 @@ class CombinedNeroOrcaSink(RecordableSink):
             vis.user_scn.flags[int(mujoco.mjtRndFlag.mjRND_REFLECTION)] = 0
             vis.sync()
             self._viewer = vis
+            self._viewer_ended = False
+            self.viewer_error = None
             logger.info(
                 "MuJoCo 창 제목: Nero_orca_view  (%s)",
                 "실물 상태 + 반투명 명령 고스트" if self.uses_hardware else "시뮬 상태",
@@ -427,11 +452,13 @@ class CombinedNeroOrcaSink(RecordableSink):
             t0 = time.perf_counter()
             try:
                 if not vis.is_running():
-                    self._viewer = None
+                    self._viewer_ended = True  # closed by the user; close() still releases it
                     return
                 if self.uses_hardware and self._last_step_time is not None:
                     if t0 - self._last_step_time > IDLE_REFRESH_S:
                         self.refresh()
+                if self.hand_feedback_error is not None or self._viewer_stop.is_set():
+                    return  # strict hand feedback failed: no further frame is drawn
                 self._copy_view_state()
                 with vis.lock():
                     mujoco.mj_forward(self._model, self._viewer_data)
@@ -445,15 +472,19 @@ class CombinedNeroOrcaSink(RecordableSink):
                         for i in range(scn.ngeom):
                             scn.geoms[i].rgba[:] = GHOST_RGBA
                 vis.sync()
-            except Exception:
-                logger.exception("MuJoCo viewer update failed; closing the viewer")
-                self._viewer = None
+            except Exception as exc:
+                # e.g. the idle hardware refresh failed: no further frame; the error goes to the main
+                # thread (``viewer_error``) and close() releases viewer, CAN and serial port once each
+                logger.exception("MuJoCo viewer update failed; stopping the viewer")
+                self.viewer_error = exc
+                self._viewer_ended = True
+                self._viewer_stop.set()
                 return
             self._viewer_stop.wait(max(0.0, period - (time.perf_counter() - t0)))
 
     @property
     def viewer_running(self) -> bool:
-        return self._viewer is not None
+        return self._viewer is not None and not self._viewer_ended
 
     # ------------------------------------------------------------------ mapping
 
@@ -721,9 +752,30 @@ class CombinedNeroOrcaSink(RecordableSink):
         if self._data is None:
             return
         with self._lock:
+            if self.hand_feedback_error is not None:
+                return  # strict mode stopped: the mirror is never updated again
             self._nero.refresh()
             self._orca.refresh()
+            if self._strict_hand:
+                problem = self._hand_feedback_problem()
+                if problem:
+                    # not applied: the mirror must not show a held pose as the current hand
+                    self.hand_feedback_error = problem
+                    self._viewer_stop.set()
+                    logger.error("Orca readback INVALID: mirror stopped (%s)", problem)
+                    return
             self._advance(self._nero_cmd.copy())
+
+    def _hand_feedback_problem(self) -> str | None:
+        """Why the last hardware Orca reading is not a complete, valid pose (None if it is)."""
+        if not self._orca.hardware:
+            return None
+        issues = self._orca.readback_issues
+        if issues:
+            return "\n  " + "\n  ".join(format_orca_issue(info) for info in issues.values())
+        deg = self._orca.deg or {}
+        bad = [j for j in self._orca_joint_ids if deg.get(j) is None or not math.isfinite(float(deg[j]))]
+        return f"missing/NaN joints {bad}" if bad else None
 
     def _settle(self, seconds: float) -> None:
         with self._lock:

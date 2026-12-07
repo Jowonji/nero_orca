@@ -5,7 +5,10 @@ Nothing is enabled or commanded, enforced in the SDKs: shadow uses ``hardware.Re
 (CAN transmit blocked) and ``hardware.ReadOnlyOrcaHand`` (only Feetech PING/READ/SYNC_READ packets
 leave the port; no torque/mode/config write on connect, close or error). The Orca needs a calibrated
 Feetech config, e.g. ``--orca-model-path config/orcahand_right/config.yaml``; anything else is refused
-before connecting. Use it to check that model and robot agree:
+before connecting. The hand is shown only from complete, valid readings (inside the calibrated motor
+range and joint ROM): an invalid first reading stops before the viewer opens, and any invalid reading
+while mirroring (failed read on any joint, out of range) stops the mirror without drawing it.
+Use it to check that model and robot agree:
 move the arm by hand (or with its own tools) and compare the viewer. The
 translucent ghost shows the rest pose, and the terminal prints real − rest per
 joint. A joint that moves the wrong way needs ``NERO_JOINT_SIGN`` in
@@ -28,9 +31,37 @@ import time
 import numpy as np
 from orca_core import OrcaHandConfig
 
-from combined_sink import NERO_JOINT_IDS, CombinedNeroOrcaSink, _orca_core_config_path
-from hardware import FakeNero, FakeOrca
+from combined_sink import NERO_JOINT_IDS, CombinedNeroOrcaSink, HandFeedbackInvalid, _orca_core_config_path
+from hardware import FakeNero, FakeOrca, format_orca_issue
 from limits import REST_QPOS
+
+
+class OrcaReadbackInvalid(SystemExit):
+    """The Orca reading is not a valid real pose: the mirror stops instead of showing it."""
+
+
+def _check_orca(sink: CombinedNeroOrcaSink, first: bool) -> None:
+    """Stop on any Orca reading that is not a complete, valid pose (failed read on any joint, out of
+    range, conversion anomaly): the mirror never shows a held or default hand pose as the real hand.
+    The sink (``strict_hand_feedback``) has already left such a reading out of the mirror."""
+    issues = sink.orca_readback_issues
+    problem = getattr(sink, "hand_feedback_error", None)
+    if issues or problem:
+        lines = ("\n  ".join(format_orca_issue(info) for info in issues.values()) if issues
+                 else str(problem).strip())
+        raise OrcaReadbackInvalid(
+            f"Orca readback INVALID ({'first reading' if first else 'while mirroring'}): mirror stopped, "
+            f"nothing was written to the hand.\n  {lines}")
+
+
+class MirrorViewerError(RuntimeError):
+    """The viewer thread (its idle hardware refresh) failed: the mirror stops with that error."""
+
+
+def _check_viewer(sink: CombinedNeroOrcaSink) -> None:
+    err = getattr(sink, "viewer_error", None)
+    if err is not None:
+        raise MirrorViewerError(f"mirror viewer stopped on an error ({err!r}); nothing was written to the hand") from err
 
 
 class _WavingFakeNero(FakeNero):
@@ -52,8 +83,11 @@ def _print_table(sink: CombinedNeroOrcaSink, show_hand: bool) -> None:
     for i, name in enumerate(NERO_JOINT_IDS):
         lines.append(f"{name:12s} {state[i]:9.2f} {rest[i]:10.2f} {state[i] - rest[i]:10.2f}")
     if show_hand:
-        hand = "  ".join(f"{jid}={state[i]:.0f}" for i, jid in enumerate(ids) if i >= 7)
+        hand = "  ".join(f"{jid}={state[i]:.0f}" if math.isfinite(float(state[i])) else f"{jid}=INVALID"
+                         for i, jid in enumerate(ids) if i >= 7)
         lines.append(f"orca: {hand}")
+        for info in sink.orca_readback_issues.values():
+            lines.append(f"  {format_orca_issue(info)}")
     print("\n".join(lines) + "\n", flush=True)
 
 
@@ -82,17 +116,27 @@ def main(argv: list[str] | None = None) -> None:
         nero_device=nero_device if args.nero != "sim" else None,
         orca_device=orca_device if args.orca != "sim" else None,
         show_viewer=True,
+        strict_hand_feedback=args.orca != "sim",  # no default/held hand pose shown as the real hand
     )
     period = 1.0 / max(args.print_hz, 0.1)
     try:  # close() also after a partial connect: it releases what was opened, writes nothing
-        sink.connect()
+        try:
+            sink.connect()
+        except HandFeedbackInvalid:
+            _check_orca(sink, first=True)  # the per-joint diagnostics
+            raise
+        _check_orca(sink, first=True)
         if not sink.viewer_running:
             raise SystemExit("MuJoCo viewer did not open (DISPLAY set?)")
         print("Mirroring real joints (read-only). Close the viewer or Ctrl+C to stop.\n")
         while sink.viewer_running:
+            _check_viewer(sink)
             sink.refresh()
+            _check_orca(sink, first=False)
             _print_table(sink, show_hand=args.orca != "sim")
             time.sleep(period)
+        _check_viewer(sink)  # the viewer thread stopped on an error (not a user close)
+        _check_orca(sink, first=False)
     except KeyboardInterrupt:
         pass
     finally:

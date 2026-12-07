@@ -21,12 +21,16 @@ import hardware
 import mirror_real
 from hardware import FakeNero, FakeOrca, ReadOnlyOrcaHand
 from limits import REST_QPOS
-from tests.h0_fakes import (BusRecorder, NeroFeeder, ServoSerial, StubVut, VirtualReadOnlyNero, hand_config_path,
-                            servo_port)
+from tests.h0_fakes import (BusRecorder, NeroFeeder, ServoSerial, StubVut, VirtualReadOnlyNero, cleanup_hand_config,
+                            hand_config_path, servo_port)
 from tracker import real_follow as rf
 from tracker.calibration import TrackerCalibration
 
 _CHANNELS = itertools.count()
+
+
+def tearDownModule() -> None:
+    cleanup_hand_config()
 
 
 class SpyNero(FakeNero):
@@ -307,7 +311,11 @@ class MirrorRealTest(EntryRig):
     def test_hand_silent_mirror_still_reads_only(self) -> None:
         self.feed()
         ser = ServoSerial(silent=range(1, 18))
-        self.run_main(mirror_real.main, self.argv(), self.patches(ser))
+        # H1-ORCA-READBACK-02: an incomplete first reading stops the mirror (no default pose shown)
+        with self.assertRaises(mirror_real.OrcaReadbackInvalid):
+            self.run_main(mirror_real.main, self.argv(), self.patches(ser))
+        nero = VirtualReadOnlyNero.instances[0]
+        self.assertTrue(nero.closed)
         self.assertEqual(ser.instructions(), {2})
         self.assertFalse(ser.is_open)
         self.assert_bus_silent()

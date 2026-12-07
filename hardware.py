@@ -328,6 +328,11 @@ class OrcaOutput:
     def deg(self) -> dict[str, float] | None:
         return None if self._deg is None else dict(self._deg)
 
+    @property
+    def readback_issues(self) -> dict[str, dict]:
+        """Per-joint diagnostics of the last reading from a validating driver (empty otherwise)."""
+        return dict(getattr(self._device, "readback_issues", None) or {})
+
     def send(self, positions: object, num_steps: int = 1) -> None:
         if self.mode == "real":
             assert self._device is not None
@@ -391,6 +396,84 @@ def _strict_feetech_positions(client) -> tuple[np.ndarray, np.ndarray, np.ndarra
         if result == COMM_SUCCESS and error == 0:
             pos[i] = client._normalize_position(client.packet_handler.scs_tohost(raw, 15)) * client.pos_scale
     return pos, np.zeros(n), np.zeros(n)
+
+
+# A valid Orca reading lies inside the calibrated motor limits and the joint ROM themselves. The only
+# tolerance is representation error, not a margin: calibration.yaml stores limits as float32 (a tick
+# multiple is off by at most half a float32 ulp below 8 rad = 4.8e-7 rad; measured max 2.3e-7), while
+# readings are float64 ticks * 2pi/4096 (1 tick = 1.5e-3 rad). 1e-4 deg of joint is ~1.4e-6 rad of motor
+# at the smallest ratio (0.0143 rad/deg), i.e. < 0.001 tick. Nothing is clamped.
+ORCA_MOTOR_LIMIT_EPS_RAD = 5e-7
+ORCA_JOINT_ROM_EPS_DEG = 1e-4
+# Diagnostics only: an INVALID reading within this many joint degrees of the range is labelled
+# "just outside" (e.g. a finger resting slightly past its calibrated stop); it is still INVALID.
+ORCA_NEAR_RANGE_DEG = 5.0
+FEETECH_TICKS_PER_RAD = 4096 / (2.0 * np.pi)
+
+
+def orca_readback_issues(hand, motor_pos, joint_deg: dict) -> dict:
+    """Why each joint of one Orca reading is not a valid real pose, keyed by joint name.
+
+    ``hand``: the orca_core ``OrcaHand`` whose ``_motor_to_joint_pos`` produced ``joint_deg`` from
+    ``motor_pos`` (rad, ordered by ``config.motor_ids``; NaN = failed read). The SDK subtracts the
+    ±2π wrap it chose once and converts without re-checking the range, so a wrap that does not bring
+    the motor back into its calibrated limits still yields a finite, wrong joint angle. Each entry
+    keeps the motor/joint ids, raw and corrected values, limits and the reason."""
+    cfg = hand.config
+    wraps = hand._wrap_offsets_dict or {}
+    issues = {}
+    for idx, motor_id in enumerate(cfg.motor_ids):
+        joint = cfg.motor_to_joint_dict.get(motor_id)
+        lo, hi = hand.motor_limits_dict[motor_id]
+        ratio = hand.calibration.joint_to_motor_ratios_dict.get(motor_id)
+        raw = float(motor_pos[idx])
+        wrap = float(wraps.get(motor_id, 0.0))
+        value = joint_deg.get(joint)
+        rom = cfg.joint_roms_dict.get(joint)
+        info = {
+            "joint": joint, "motor_id": motor_id, "raw_rad": raw,
+            "raw_ticks": raw * FEETECH_TICKS_PER_RAD if np.isfinite(raw) else None,
+            "wrap_rad": wrap, "corrected_rad": raw - wrap, "motor_limits_rad": (lo, hi),
+            "ratio_rad_per_deg": ratio, "joint_deg": value, "joint_rom_deg": rom,
+            "inverted": bool(cfg.joint_inversion_dict.get(joint, False)),
+        }
+        excess_deg = None  # how far outside the range (joint degrees), for the diagnostics
+        if not np.isfinite(raw):
+            reason = "no position reading (communication failure)"
+        elif lo is None or hi is None or not ratio:
+            reason = "motor not calibrated"
+        elif not (lo - ORCA_MOTOR_LIMIT_EPS_RAD <= raw - wrap <= hi + ORCA_MOTOR_LIMIT_EPS_RAD):
+            over = lo - (raw - wrap) if raw - wrap < lo else (raw - wrap) - hi
+            excess_deg = over / abs(ratio)
+            reason = (f"motor outside calibrated range after SDK wrap {wrap:+.4f} rad: "
+                      f"{raw - wrap:.4f} not in [{lo:.4f}, {hi:.4f}] "
+                      f"(by {over * FEETECH_TICKS_PER_RAD:.1f} ticks = {excess_deg:.2f} joint deg)")
+        elif value is None or not np.isfinite(float(value)):
+            reason = "joint value not finite"
+        elif rom is None or not (rom[0] - ORCA_JOINT_ROM_EPS_DEG <= float(value) <= rom[1] + ORCA_JOINT_ROM_EPS_DEG):
+            v = float(value)
+            excess_deg = None if rom is None else (rom[0] - v if v < rom[0] else v - rom[1])
+            reason = f"joint {v:.3f} deg outside range {rom}"
+        else:
+            continue
+        info["excess_deg"] = excess_deg
+        info["near_range"] = excess_deg is not None and excess_deg <= ORCA_NEAR_RANGE_DEG
+        if info["near_range"]:
+            reason += " [just outside: still INVALID]"
+        info["reason"] = reason
+        info["kind"] = "comm" if reason.startswith("no position") else "range"
+        issues[joint] = info
+    return issues
+
+
+def format_orca_issue(info: dict) -> str:
+    lo, hi = info["motor_limits_rad"]
+    ticks = "—" if info["raw_ticks"] is None else f"{info['raw_ticks']:.0f}"
+    joint = info["joint_deg"]
+    joint = "—" if joint is None or not np.isfinite(float(joint)) else f"{float(joint):.2f}"
+    return (f"motor {info['motor_id']} / {info['joint']}: raw {info['raw_rad']:.4f} rad ({ticks} ticks), "
+            f"wrap {info['wrap_rad']:+.4f}, corrected {info['corrected_rad']:.4f}, limits "
+            f"[{lo}, {hi}], joint {joint} deg, range {info['joint_rom_deg']} -> INVALID: {info['reason']}")
 
 
 class ReadOnlyAgxNero(PyAgxNero):
@@ -460,6 +543,8 @@ class ReadOnlyOrcaHand:
             self._hand = OrcaHand(model_path)
         self.config = self._hand.config
         self._client = None
+        self.readback_issues: dict[str, dict] = {}  # joint -> diagnostics of the last reading
+        self._reported: frozenset | None = None
 
     def _open_port(self, port_handler) -> bool:
         return port_handler.openPort()
@@ -489,11 +574,27 @@ class ReadOnlyOrcaHand:
         # reach it and retry a (refused) torque-off forever (the SDK's set_torque_enabled retries=-1).
         if self._client is None:
             raise RuntimeError("read-only Orca not connected")
+        from orca_core import OrcaJointPositions
+
         self._hand._motor_client = self._client
         try:
-            return dict(self._hand.get_joint_position().as_dict())
+            # = OrcaHand.get_joint_position(), with the motor reading kept for the validity check
+            motor_pos = self._hand.get_motor_pos()
+            deg = dict(OrcaJointPositions.from_dict(self._hand._motor_to_joint_pos(motor_pos)).as_dict())
         finally:
             self._hand._motor_client = None
+        issues = orca_readback_issues(self._hand, motor_pos, deg)
+        for joint in issues:  # never published as a real pose: NaN is the invalid-joint value downstream
+            deg[joint] = float("nan")
+        self.readback_issues = issues
+        key = frozenset((joint, info["kind"]) for joint, info in issues.items())
+        if key != self._reported:
+            self._reported = key
+            for info in issues.values():
+                logger.warning("Orca readback %s", format_orca_issue(info))
+            if not issues:
+                logger.info("Orca readback valid on all %d joints", len(deg))
+        return deg
 
     def enable(self) -> None:
         raise ReadOnlyViolation("read-only Orca: enable refused")
