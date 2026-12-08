@@ -312,6 +312,8 @@ class RealFollow:
         if self.failure is not None:
             return False
         try:
+            if self._viewer_failed():
+                return False
             now = self.clock()
             self.counts["ticks"] += 1
             if not self._poll_hand(now):
@@ -345,6 +347,8 @@ class RealFollow:
                     self.sink._arm_ik.recenter()
                 self.sink.hand_send_enabled = False
                 return True
+            if self._viewer_failed():  # the viewer thread failed during this tick
+                return False
             self.sink.hand_send_enabled = self.glove_state == "live"
             self.sink.dispatch_action(self.hand)
             self.counts["dispatch"] += 1
@@ -353,6 +357,18 @@ class RealFollow:
             self.failure = exc
             logger.exception("real_follow control step failed: stopping, no further commands")
             return False
+
+    def _viewer_failed(self) -> bool:
+        """The viewer thread stopped on an exception (``viewer_error``, e.g. its idle hardware
+        refresh): the ghost can no longer be checked, so the loop stops (fail-stop, as any loop
+        exception) and main() closes the devices and saves the log."""
+        err = getattr(self.sink, "viewer_error", None)
+        if err is None:
+            return False
+        self.failure = err
+        self.sink.hand_send_enabled = False
+        logger.error("viewer stopped on an error (%r): stopping, no further commands", err)
+        return True
 
     def _hand_feedback_ok(self) -> bool:
         """Read the Orca now; True when every joint came back finite. The mirror (and with it the

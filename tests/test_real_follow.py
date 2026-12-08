@@ -730,6 +730,47 @@ class FailStopTest(Rig):
         self.assertFalse(self.loop.tick())
         self.assertEqual(len(self.nero.sent), s0)
 
+    def test_viewer_error_stops_before_any_further_step(self) -> None:
+        """H2-ORCA-READBACK-RACE-01: a viewer-thread exception (``viewer_error``) stops the loop:
+        no further IK step, read or command, also when it arrives inside a tick."""
+        self.build()
+        self.engage()
+        self.run_ticks(0.5, d_base=(0, 0.03, 0))
+        s0, h0 = len(self.nero.sent), len(self.orca.sent)
+        cmd0 = self.sink._nero_cmd.copy()
+        err = OSError("viewer idle refresh failed")
+        self.sink.viewer_error = err
+        with mock.patch.object(self.sink, "dispatch_action", side_effect=AssertionError("dispatched")) as disp, \
+                mock.patch.object(self.sink._orca, "refresh", side_effect=AssertionError("read")) as orca_read, \
+                self.assertLogs(rf.logger, "ERROR"):
+            self.assertFalse(self.run_ticks(0.5, d_base=(0, 0.06, 0)))
+            self.assertFalse(self.loop.tick())  # stays stopped
+        disp.assert_not_called()
+        orca_read.assert_not_called()
+        self.assertIs(self.loop.failure, err)
+        self.assertFalse(self.sink.hand_send_enabled)
+        np.testing.assert_array_equal(self.sink._nero_cmd, cmd0)
+        self.assertEqual((len(self.nero.sent), len(self.orca.sent)), (s0, h0))
+
+    def test_viewer_error_during_a_tick_skips_its_dispatch(self) -> None:
+        self.build()
+        self.engage()
+        s0 = len(self.nero.sent)
+        real_refresh = self.sink._orca.refresh
+
+        def refresh():  # the viewer thread fails while this tick reads the hand
+            deg = real_refresh()
+            self.sink.viewer_error = OSError("viewer idle refresh failed")
+            return deg
+
+        with mock.patch.object(self.sink._orca, "refresh", side_effect=refresh), \
+                mock.patch.object(self.sink, "dispatch_action", side_effect=AssertionError("dispatched")) as disp, \
+                self.assertLogs(rf.logger, "ERROR"):
+            self.assertFalse(self.run_ticks(0.2, d_base=(0, 0.06, 0)))
+        disp.assert_not_called()
+        self.assertIsInstance(self.loop.failure, OSError)
+        self.assertEqual(len(self.nero.sent), s0)
+
     def test_tracker_client_exception_holds(self) -> None:
         """TrackerArmSource.run turns a client exception into a hold (invalidate)."""
         import threading

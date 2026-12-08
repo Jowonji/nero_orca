@@ -15,6 +15,7 @@ angles; verify them with ``mirror_real.py`` before using ``real``.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Protocol
 
@@ -589,6 +590,12 @@ class ReadOnlyOrcaHand:
         self.last_sample: dict | None = None  # 17-axis evidence of the last reading (``orca_sample``)
         self.on_sample = None  # optional callback(sample) after every reading, valid or not
         self._seq = 0
+        # One reading at a time (control loop and viewer idle refresh both read): the SDK client is
+        # attached to the shared OrcaHand only for the duration of a reading, so an unserialized
+        # second reader's detach left the first one with _motor_client=None (H2 shadow). The lock
+        # covers attach / read / conversion / detach / evidence (seq, last_sample, on_sample) and
+        # close(). Lock order: callers may hold the sink lock; on_sample must not take the sink lock.
+        self._io_lock = threading.Lock()
 
     def _open_port(self, port_handler) -> bool:
         return port_handler.openPort()
@@ -616,6 +623,10 @@ class ReadOnlyOrcaHand:
     def read_deg(self) -> dict[str, float]:
         # The client is attached only while reading: otherwise OrcaHand.disconnect() / __del__ would
         # reach it and retry a (refused) torque-off forever (the SDK's set_torque_enabled retries=-1).
+        with self._io_lock:
+            return self._read_deg_locked()
+
+    def _read_deg_locked(self) -> dict[str, float]:
         if self._client is None:
             raise RuntimeError("read-only Orca not connected")
         from orca_core import OrcaJointPositions
@@ -659,8 +670,9 @@ class ReadOnlyOrcaHand:
         raise ReadOnlyViolation("read-only Orca: send_deg refused")
 
     def close(self) -> None:
-        client, self._client = self._client, None
-        self._hand._motor_client = None  # OrcaHand.__del__ -> disconnect() stays a no-op
+        with self._io_lock:  # waits for a reading in progress: never closes the port under it
+            client, self._client = self._client, None
+            self._hand._motor_client = None  # OrcaHand.__del__ -> disconnect() stays a no-op
         if client is not None:
             client._connected = False
             try:

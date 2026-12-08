@@ -12,9 +12,12 @@ from __future__ import annotations
 import contextlib
 import io
 import math
+import shutil
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -176,6 +179,68 @@ class NormalAndInvalidExitTest(ViewerRig):
                 self.assertIsNotNone(state["sync_at_error"])
                 self.assertLessEqual(self.vis.sync_calls - state["sync_at_error"], 1)  # at most the frame in flight
                 self.assert_closed_once(ser)
+
+
+class RealFollowViewerErrorTest(ViewerRig):
+    """H2-ORCA-READBACK-RACE-01: ``tracker.real_follow.main`` (shadow/shadow, viewer on) when the
+    viewer thread's idle refresh fails: no frame, no dispatch after the error, main() reports it,
+    closes viewer / CAN / serial port once each and saves the log. READ only, no CAN frame."""
+
+    def test_viewer_error_stops_the_loop_closes_and_saves_the_log(self) -> None:
+        from tests.h0_fakes import StubVut
+        from tracker import real_follow as rf
+
+        self.feed()
+        ser = ServoSerial()
+        real_read = ReadOnlyOrcaHand.read_deg
+        real_dispatch = combined_sink.CombinedNeroOrcaSink.dispatch_action
+        t_start = time.monotonic()
+        state = {"sync_at_error": None, "viewer_reads": 0, "main_reads_after": 0, "dispatch": 0,
+                 "dispatch_after": 0, "sink": None}
+
+        def read_deg(dev):
+            name = threading.current_thread().name
+            sink = state["sink"]
+            if name == "mujoco-viewer":
+                state["viewer_reads"] += 1
+                if state["sync_at_error"] is None and state["viewer_reads"] >= 5:
+                    state["sync_at_error"] = self.vis.sync_calls
+                    raise OSError("serial read failed in the idle refresh")
+            elif sink is not None and sink.viewer_error is not None:
+                state["main_reads_after"] += 1
+            return real_read(dev)
+
+        def dispatch(sink, action):
+            state["sink"] = sink
+            state["dispatch"] += 1
+            if sink.viewer_error is not None:
+                state["dispatch_after"] += 1
+            return real_dispatch(sink, action)
+
+        log = Path(tempfile.mkdtemp(prefix="rf_viewer_err_")) / "run.npz"
+        self.addCleanup(shutil.rmtree, log.parent, True)
+        argv = self.rf_argv(path=self.hand, seconds=15)
+        argv.remove("--no-viewer")
+        argv += ["--log", str(log)]
+        patches = self.patches(ser, [
+            mock.patch.object(rf, "VutClient", StubVut),
+            mock.patch.object(combined_sink, "IDLE_REFRESH_S", -1.0),  # the viewer refreshes every frame
+            mock.patch.object(ReadOnlyOrcaHand, "read_deg", read_deg),
+            mock.patch.object(combined_sink.CombinedNeroOrcaSink, "dispatch_action", dispatch)])
+        out = self.run_bounded(rf.main, argv, patches)
+        elapsed = time.monotonic() - t_start
+        self.assertIsNotNone(state["sync_at_error"], "the viewer never failed")
+        self.assertGreaterEqual(state["viewer_reads"], 5)  # concurrent viewer + control reads before it
+        self.assertGreater(state["dispatch"], 0)
+        self.assertEqual(state["dispatch_after"], 0)  # nothing computed or dispatched after it
+        self.assertLessEqual(state["main_reads_after"], 1)  # at most the read of the tick in flight
+        self.assertEqual(self.vis.sync_calls, state["sync_at_error"])  # no frame after it
+        self.assertLess(elapsed, 10.0)  # stopped by the error, not by --seconds
+        self.assertIn("stopped by OSError('serial read failed in the idle refresh')", out)
+        self.assertIn(f"log -> {log}", out)
+        with np.load(log, allow_pickle=False) as z:
+            self.assertGreater(len(z["t"]), 0)
+        self.assert_closed_once(ser)
 
 
 class H1RawRecordPathTest(unittest.TestCase):

@@ -7,6 +7,8 @@ records every byte. No hardware, no sockets to devices."""
 from __future__ import annotations
 
 import gc
+import math
+import threading
 import unittest
 from unittest import mock
 
@@ -14,6 +16,7 @@ import numpy as np
 
 import hardware
 from hardware import ReadOnlyAgxNero, ReadOnlyOrcaHand, ReadOnlyViolation, lock_can_writes
+from tests.h0_fakes import ServoSerial, hand_config_path, servo_port
 
 
 class NeroReadOnlyTest(unittest.TestCase):
@@ -201,6 +204,193 @@ class OrcaReadOnlyTest(unittest.TestCase):
             with self.assertRaises(ReadOnlyViolation):
                 ReadOnlyOrcaHand(orca_config_path())
         dump.assert_not_called()
+
+
+class GateSerial(ServoSerial):
+    """Pauses thread ``reader-A`` right after its first reading's last position READ (the response is
+    already queued) until ``release`` is set: the second reader then runs against that exact state."""
+
+    def __init__(self, *a, **kw) -> None:
+        super().__init__(*a, **kw)
+        self.paused = threading.Event()
+        self.release = threading.Event()
+
+    def write(self, data) -> int:
+        n = super().write(data)
+        pkt = bytes(data)
+        if (threading.current_thread().name == "reader-A" and not self.paused.is_set()
+                and len(pkt) >= 6 and pkt[4] == 2 and pkt[2] == 17):
+            self.paused.set()
+            self.release.wait(5.0)
+        return n
+
+
+class SignalLock:
+    """Lock wrapper: sets ``contended`` when an acquire would block. A thread named ``hold`` then
+    waits for ``until`` before acquiring (the SDK client is used only after that point)."""
+
+    def __init__(self, inner, contended: threading.Event, hold: str | None = None,
+                 until: threading.Event | None = None) -> None:
+        self._inner, self.contended, self._hold, self._until = inner, contended, hold, until
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if self._inner.acquire(False):
+            return True
+        self.contended.set()
+        if not blocking:
+            return False
+        if self._until is not None and threading.current_thread().name == self._hold:
+            self._until.wait(5.0)
+        return self._inner.acquire(True, timeout)
+
+    def release(self) -> None:
+        self._inner.release()
+
+    __enter__ = acquire
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+class NoLock:
+    """The driver lock removed: the pre-fix behaviour."""
+
+    def __enter__(self) -> None:
+        pass
+
+    def __exit__(self, *exc) -> None:
+        pass
+
+
+class OrcaConcurrentReadTest(unittest.TestCase):
+    """H2-ORCA-READBACK-RACE-01: control loop and viewer idle refresh read the same read-only hand.
+
+    Fixed schedule, no timing luck: reader A pauses inside its first reading (client attached, SDK
+    motor lock held); reader B starts and blocks on whichever lock it reaches first (SignalLock tells
+    which); B may use the SDK client only after A has returned. Without the driver lock that is the
+    H2 error (_motor_client None); with it B waits for A and both readings are complete."""
+
+    def make(self, ser: ServoSerial) -> ReadOnlyOrcaHand:
+        with mock.patch.object(ReadOnlyOrcaHand, "_open_port", servo_port(ser)):
+            dev = ReadOnlyOrcaHand(hand_config_path())
+            dev.connect()
+        self.addCleanup(dev.close)
+        return dev
+
+    def race(self, dev: ReadOnlyOrcaHand, ser: GateSerial, second="read"):
+        """Reader A, then ``second`` (``read`` or ``close``) while A is inside its reading. Returns
+        (results, errors, driver lock contended, SDK motor lock contended)."""
+        a_done, io_hit, sdk_hit, any_hit = (threading.Event() for _ in range(4))
+        if not isinstance(dev._io_lock, NoLock):
+            dev._io_lock = SignalLock(dev._io_lock, io_hit)
+        dev._hand._motor_lock = SignalLock(dev._hand._motor_lock, sdk_hit, hold="reader-B", until=a_done)
+        for ev in (io_hit, sdk_hit):  # either contention = B is blocked
+            ev.set = (lambda orig: lambda: (orig(), any_hit.set()))(ev.set)
+        results, errors = {}, {}
+
+        def body(name, fn, done=None):
+            def run():
+                try:
+                    results[name] = fn()
+                except Exception as exc:  # noqa: BLE001 - the test inspects it
+                    errors[name] = exc
+                finally:
+                    if done is not None:
+                        done.set()
+            return threading.Thread(target=run, name=name, daemon=True)
+
+        a = body("reader-A", dev.read_deg, a_done)
+        b = body("reader-B", dev.read_deg if second == "read" else dev.close)
+        a.start()
+        self.assertTrue(ser.paused.wait(5.0), "reader A never reached its reading")
+        b.start()
+        self.assertTrue(any_hit.wait(5.0), "reader B never blocked")
+        closed_while_reading = ser.close_calls
+        ser.raws[3] += 7  # B's own reading differs from A's on motor 3
+        ser.release.set()
+        a.join(5.0)
+        b.join(5.0)
+        self.assertFalse(a.is_alive() or b.is_alive())
+        return results, errors, io_hit.is_set(), sdk_hit.is_set(), closed_while_reading
+
+    def by_motor(self, sample: dict) -> dict[int, dict]:
+        return {m["motor_id"]: m for m in sample["motors"]}
+
+    def test_without_the_lock_the_schedule_reproduces_the_h2_error(self) -> None:
+        ser = GateSerial()
+        dev = self.make(ser)
+        dev._io_lock = NoLock()
+        results, errors, _, sdk_hit, _ = self.race(dev, ser)
+        self.assertTrue(sdk_hit)  # B reached the SDK while A held it
+        self.assertIn("reader-A", results)
+        self.assertIsInstance(errors.get("reader-B"), AttributeError)
+        self.assertIn("NoneType", str(errors["reader-B"]))  # = the H2 shadow exception
+        self.assertEqual(ser.instructions(), {2})
+
+    def concurrent_reads(self, silent=()):
+        ser = GateSerial(silent=silent)
+        dev = self.make(ser)
+        seen = []
+        dev.on_sample = seen.append
+        first3 = ser.raws[3]
+        results, errors, io_hit, sdk_hit, _ = self.race(dev, ser)
+        self.assertEqual(errors, {})
+        self.assertTrue(io_hit)
+        self.assertFalse(sdk_hit)  # B never touched the SDK client during A's reading
+        a, b = results["reader-A"], results["reader-B"]
+        self.assertEqual(len(a), 17)
+        self.assertEqual(len(b), 17)
+        # evidence in reading order, one sample per reading, each with its own bus reads and ticks
+        self.assertEqual([s["seq"] for s in seen], [1, 2])
+        self.assertIs(seen[-1], dev.last_sample)
+        self.assertEqual([s["bus_reads"] for s in seen], [2, 1])  # A: + the SDK's first wrap READ
+        self.assertLessEqual(seen[0]["t_mono_read"], seen[1]["t_mono_start"])
+        self.assertEqual(self.by_motor(seen[0])[3]["tick"], first3)
+        self.assertEqual(self.by_motor(seen[1])[3]["tick"], first3 + 7)
+        for sample, deg in zip(seen, (a, b)):
+            self.assertEqual(sorted(self.by_motor(sample)), list(range(1, 18)))
+            for rec in sample["motors"]:
+                pub = deg[rec["joint"]]
+                if rec["valid"]:
+                    self.assertEqual(rec["published_deg"], pub)
+                else:
+                    self.assertIsNone(rec["published_deg"])
+                    self.assertTrue(math.isnan(pub))
+        self.assertEqual(ser.instructions(), {2})  # READ only
+        return dev, seen, a, b
+
+    def test_concurrent_reads_are_serialized_17_valid_axes(self) -> None:
+        dev, seen, a, b = self.concurrent_reads()
+        self.assertTrue(all(s["valid"] for s in seen))
+        self.assertTrue(all(math.isfinite(v) for v in (*a.values(), *b.values())))
+        self.assertEqual(dev.readback_issues, {})
+
+    def test_concurrent_invalid_reading_stays_per_axis(self) -> None:
+        dev, seen, a, b = self.concurrent_reads(silent={9})
+        joint9 = dev.config.motor_to_joint_dict[9]
+        for sample, deg in zip(seen, (a, b)):
+            self.assertFalse(sample["valid"])
+            self.assertEqual([r["motor_id"] for r in sample["motors"] if not r["valid"]], [9])
+            self.assertTrue(math.isnan(deg[joint9]))
+            self.assertTrue(all(math.isfinite(v) for j, v in deg.items() if j != joint9))
+        self.assertEqual(list(dev.readback_issues), [joint9])
+
+    def test_close_waits_for_the_reading_then_closes_once(self) -> None:
+        ser = GateSerial()
+        dev = self.make(ser)
+        results, errors, io_hit, sdk_hit, closed_while_reading = self.race(dev, ser, second="close")
+        self.assertEqual(errors, {})
+        self.assertTrue(io_hit)
+        self.assertEqual(closed_while_reading, 0)  # the port stayed open under the reading
+        self.assertTrue(all(math.isfinite(v) for v in results["reader-A"].values()))
+        self.assertEqual((ser.close_calls, ser.is_open), (1, False))
+        self.assertIsNone(dev._client)
+        self.assertIsNone(dev._hand._motor_client)
+        with self.assertRaisesRegex(RuntimeError, "not connected"):
+            dev.read_deg()
+        dev.close()  # idempotent
+        self.assertEqual(ser.close_calls, 1)
+        self.assertEqual(ser.instructions(), {2})
 
 
 class ShadowDefaultsTest(unittest.TestCase):
