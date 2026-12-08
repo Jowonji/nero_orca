@@ -14,7 +14,12 @@ robot needs (``docs/tracker-rokoko-real-robot-plan.md`` §3 A-D, decision 2026-1
 - Profile (fixed): joint speed <= 0.6 rad/s in the IK (= the output cap ``hardware.NERO_MAX_JOINT_SPEED``),
   EE speed <= 0.2 m/s, table guard at the *measured* table height ``--table-z-cm`` (required, no
   default: the simulation's z = 0 is not a measurement) with fingers +1 cm (no table contact) and the
-  rest of the robot +3 cm. Position-first only (rotation gain 0), ``--hand-home`` down30 / down45.
+  rest of the robot +3 cm, checked with the real hand (mirror) and with the commanded hand (the
+  ghost: fingers + wrist): a hand command that would go lower below the line is held, status
+  ``HAND-TABLE`` (H2-TABLE-CLEARANCE-01). During ``h`` the hand command in force is kept (no new
+  glove target) and every home step is checked the same way: a step that would go lower under a
+  line cancels the home move, the clutch stays open (H2-TABLE-CLEARANCE-HOME-02).
+  Position-first only (rotation gain 0), ``--hand-home`` down30 / down45.
 - Start: no home move. The command starts at the arm's joint feedback and the clutch is OPEN (the
   arm holds and ignores the tracker). ``c`` engages only when the arm sits inside the workspace box
   near the home orientation; otherwise press ``h`` first (joint-space return at 0.5 rad/s, refused
@@ -199,6 +204,7 @@ def make_sink(nero_output: str, orca_output: str, table_z: float, home: str = "d
         nero_can=nero_can, nero_speed_percent=nero_speed, nero_device=nero_device, orca_device=orca_device,
         ik_target=IK_TARGET, arm_ik_options=real_profile_options(table_z, home), scene_xml=SCENES["default"],
         orca_model_path=orca_model_path, home_on_connect=False, kinematic_hand_mirror=True, hand_before_arm=True,
+        command_hand_table_guard=True,
     )
 
 
@@ -226,7 +232,8 @@ def engage_refusal(sink) -> str | None:
 
 def home_path_refusal(sink, samples: int = HOME_PATH_SAMPLES) -> str | None:
     """Why ``h`` may not run now: the straight joint path from the command to home would take a
-    protected part below the table clearance (or the fingers below theirs) lower than it is now."""
+    protected part below the table clearance (or the fingers below theirs) lower than it is now,
+    with the real hand (mirror) or with the hand command in force (the ghost)."""
     import mujoco
 
     ik = sink._arm_ik
@@ -241,17 +248,26 @@ def home_path_refusal(sink, samples: int = HOME_PATH_SAMPLES) -> str | None:
         fk = mujoco.MjData(sink._model)
         fk.qpos[:] = sink._data.qpos
         q0, q1 = ik._q.copy(), ik.home_q
-    lows = []
-    for s in np.linspace(0.0, 1.0, samples):
-        fk.qpos[:7] = q0 + s * (q1 - q0)
-        mujoco.mj_kinematics(sink._model, fk)
-        lows.append(ik._table_lows(fk))
-    start_p, start_f = lows[0]
-    for low_p, low_f in lows[1:]:
-        if low_p < table.z + table.clearance and low_p < start_p - 1e-6:
-            return f"home path takes the arm/hand to {(low_p - table.z) * 100:.1f} cm above the table"
-        if low_f < table.z + table.finger_clearance and low_f < start_f - 1e-6:
-            return f"home path takes the fingers to {(low_f - table.z) * 100:.1f} cm above the table"
+        hands = [None]
+        if getattr(sink, "_command_hand_guard", False):
+            hands.append(sink._hand_qpos(sink._command_hand_in_force()))
+    actual = fk.qpos.copy()
+    for hand in hands:
+        fk.qpos[:] = actual
+        for adr, v in (hand or {}).items():
+            fk.qpos[adr] = v
+        lows = []
+        for s in np.linspace(0.0, 1.0, samples):
+            fk.qpos[:7] = q0 + s * (q1 - q0)
+            mujoco.mj_kinematics(sink._model, fk)
+            lows.append(ik._table_lows(fk))
+        start_p, start_f = lows[0]
+        which = "" if hand is None else " (commanded hand)"
+        for low_p, low_f in lows[1:]:
+            if low_p < table.z + table.clearance and low_p < start_p - 1e-6:
+                return f"home path takes the arm/hand{which} to {(low_p - table.z) * 100:.1f} cm above the table"
+            if low_f < table.z + table.finger_clearance and low_f < start_f - 1e-6:
+                return f"home path takes the fingers{which} to {(low_f - table.z) * 100:.1f} cm above the table"
     return None
 
 
@@ -272,7 +288,8 @@ class RealFollow:
         self.feedback_stale = False
         self.failure: BaseException | None = None
         self.counts = {"ticks": 0, "dispatch": 0, "feedback_stale": 0, "glove_hold": 0, "glove_hold_events": 0,
-                       "feedback_recoveries": 0, "home_cancelled": 0, "hand_feedback_missing": 0}
+                       "feedback_recoveries": 0, "home_cancelled": 0, "hand_feedback_missing": 0,
+                       "hand_table_hold": 0, "home_table_cancelled": 0}
         self._hand_missing_logged = False
         sink.set_arm_clutch(False)  # start disengaged: the arm holds, the tracker is ignored
         sink.hand_send_enabled = False  # no Orca command before the first glove command
@@ -350,8 +367,15 @@ class RealFollow:
             if self._viewer_failed():  # the viewer thread failed during this tick
                 return False
             self.sink.hand_send_enabled = self.glove_state == "live"
+            cancels = getattr(self.sink._arm_ik, "home_table_cancels", 0)
             self.sink.dispatch_action(self.hand)
             self.counts["dispatch"] += 1
+            if getattr(self.sink._arm_ik, "home_table_cancels", 0) != cancels:
+                self.counts["home_table_cancelled"] += 1
+                logger.warning("home move cancelled: the next step would go lower under the table clearance "
+                               "(clutch stays open; h checks the path again)")
+            if getattr(self.sink, "hand_table_held", False):
+                self.counts["hand_table_hold"] += 1
             return True
         except Exception as exc:  # fail-stop: no further commands from this loop
             self.failure = exc
@@ -585,7 +609,8 @@ def main(argv: list[str] | None = None) -> None:
                 arm = ("FEEDBACK-STALE" if loop.feedback_stale else "HOME" if ik_s.homing
                        else "CLUTCH" if not ik_s.clutch_engaged else "HOLD" if sink.arm_holding else "FOLLOW")
                 w = walls(ik_s)
-                edge = ("  WALL" if w.any() else "") + ("  REACH" if ik_s.reach_limited else "")
+                edge = (("  WALL" if w.any() else "") + ("  REACH" if ik_s.reach_limited else "")
+                        + ("  HAND-TABLE" if sink.hand_table_held else ""))
                 glove = f"  glove {loop.glove_state}{'' if sink.hand_send_enabled else ' (hand not sent)'}" if args.rokoko else ""
                 print(f"[{st}] arm {arm}{edge}{glove}  orca wrist {sink._wrist_deg():+5.1f} deg"
                       f"  ticks {loop.counts['dispatch']}/{loop.counts['ticks']}", flush=True)

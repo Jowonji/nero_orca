@@ -582,6 +582,14 @@ class NeroArmIK:
         self._table = table
         self._table_now = (math.inf, math.inf)
         self._table_offset = (0.0, 0.0)
+        # Commanded Orca joints (qpos address -> rad, ``set_table_hand``): when set, each arm step is
+        # also checked with this hand pose (the command ghost), not only with the hand in ``data``.
+        self._table_hand: dict[int, float] | None = None
+        self._table_now_cmd = (math.inf, math.inf)
+        # Home moves are checked tick by tick against the table too (opt-in, set by the sink's
+        # command-hand guard): a step that would go lower under a line cancels the home move.
+        self.home_table_guard = False
+        self.home_table_cancels = 0
         if table is not None:
             self._table_geoms = self._table_geom_sets()
         self.reach_limited = False  # the last solve pulled the target back to the reachable edge
@@ -706,6 +714,46 @@ class NeroArmIK:
         protected, fingers = self._table_geoms
         return self._geom_low(fk, protected), self._geom_low(fk, fingers)
 
+    def set_table_hand(self, hand: dict[int, float] | None) -> None:
+        """Commanded Orca joints (qpos address -> rad, wrist included) for the table guard: each arm
+        step must then also keep the clearance (or not go lower) with this hand, besides the hand
+        state in ``data`` (real feedback / sim). ``None``: only the hand in ``data`` (default)."""
+        self._table_hand = None if hand is None else {int(a): float(v) for a, v in hand.items()}
+
+    def _table_lows_at(self, data, q: np.ndarray, hand: dict[int, float] | None) -> tuple[float, float]:
+        """Table lows of ``data``'s state with the arm at ``q`` and the Orca joints in ``hand``."""
+        import mujoco
+
+        fk = self._fk_data
+        fk.qpos[:] = data.qpos
+        fk.qpos[:7] = q
+        for adr, v in (hand or {}).items():
+            fk.qpos[adr] = v
+        mujoco.mj_kinematics(self._model, fk)
+        return self._table_lows(fk)
+
+    def _table_worse(self, lows: tuple[float, float], now: tuple[float, float]) -> bool:
+        """The existing rule: below the clearance line and lower than now (protected / fingers)."""
+        t = self._table
+        return (lows[0] < t.z + t.clearance and lows[0] < now[0] - 1e-9) or (
+            lows[1] < t.z + t.finger_clearance and lows[1] < now[1] - 1e-9)
+
+    def table_hand_allows(self, data, q_follow: np.ndarray, q: np.ndarray,
+                          hand_now: dict[int, float], hand_new: dict[int, float]) -> bool:
+        """May the commanded hand change from ``hand_now`` to ``hand_new`` with the arm command ``q``?
+        Not when it takes a protected part (wrist, palm, hand structure) below the clearance or the
+        fingers below theirs, lower than ``hand_now`` has them (same rule as an arm step). The real
+        arm's sag below the command it follows (``q_follow``, from the state in ``data``) shifts both
+        down, as in ``_ik_guarded``. No table guard: always True."""
+        if self._table is None:
+            return True
+        actual = self._table_lows_at(data, np.asarray(data.qpos[:7], dtype=np.float64), None)
+        follow = self._table_lows_at(data, q_follow, None)
+        off = (min(0.0, actual[0] - follow[0]), min(0.0, actual[1] - follow[1]))
+        now = self._table_lows_at(data, q, hand_now)
+        new = self._table_lows_at(data, q, hand_new)
+        return not self._table_worse((new[0] + off[0], new[1] + off[1]), (now[0] + off[0], now[1] + off[1]))
+
     # ------------------------------------------------------------ recenter / clutch / home
 
     def recenter(self) -> None:
@@ -736,10 +784,45 @@ class NeroArmIK:
     def homing(self) -> bool:
         return self._homing
 
-    def _home_step(self, dt: float) -> np.ndarray:
+    def _home_step_violates(self, data, q_next: np.ndarray) -> bool:
+        """The next home step would take a part lower under its line (existing rule), with the hand
+        in ``data`` (real feedback / sim) or with the commanded hand (``set_table_hand``)."""
+        actual = self._table_lows_at(data, np.asarray(data.qpos[:7], dtype=np.float64), None)
+        cmd = self._table_lows_at(data, self._q, None)
+        off = (min(0.0, actual[0] - cmd[0]), min(0.0, actual[1] - cmd[1]))
+        shift = lambda lows: (lows[0] + off[0], lows[1] + off[1])  # noqa: E731
+        if self._table_worse(shift(self._table_lows_at(data, q_next, None)), shift(cmd)):
+            return True
+        hand = self._table_hand
+        return hand is not None and self._table_worse(shift(self._table_lows_at(data, q_next, hand)),
+                                                      shift(self._table_lows_at(data, self._q, hand)))
+
+    def _cancel_home(self) -> np.ndarray:
+        """Stop the home move where the arm is: the target becomes this pose and the input
+        re-anchors on its next sample (nothing held back is applied at once)."""
+        import mujoco
+
+        self._homing = False
+        self.home_table_cancels += 1
+        fk = self._fk_data
+        fk.qpos[:7] = self._q
+        mujoco.mj_kinematics(self._model, fk)
+        pos, rot = self.ee_pose(fk)
+        self._target, self._rot_target, self._rot_accepted = pos, rot, rot.copy()
+        self._anchor_ee, self._anchor_rot = pos.copy(), rot.copy()
+        self._origin = None
+        self._rot_origin = None
+        return self._q.copy()
+
+    def _home_step(self, dt: float, data=None) -> np.ndarray:
         step = self._rest_q - self._q
         limit = HOME_JOINT_SPEED * dt
         biggest = float(np.max(np.abs(step)))
+        if (self.home_table_guard and self._table is not None and data is not None and biggest >= 1e-9
+                and limit > 0.0):
+            q_next = self._rest_q if biggest <= limit else self._q + step * (limit / biggest)
+            if self._home_step_violates(data, q_next):
+                return self._cancel_home()
         if biggest <= limit or biggest < 1e-9:
             self._q = self._rest_q.copy()
             self._homing = False
@@ -819,6 +902,7 @@ class NeroArmIK:
         self.reach_limited = False
         self._table_now = (math.inf, math.inf)
         self._table_offset = (0.0, 0.0)
+        self._table_now_cmd = (math.inf, math.inf)
 
     @property
     def holding(self) -> bool:
@@ -862,7 +946,7 @@ class NeroArmIK:
         dt = 0.0 if self._last_solve is None else min(now - self._last_solve, 0.2)
         self._last_solve = now
         if self._homing:
-            return self._home_step(dt)
+            return self._home_step(dt, data)
         if self._clutch_open:
             self.recenter()
             return self._q.copy()
@@ -953,6 +1037,12 @@ class NeroArmIK:
         now = np.minimum(self._q - self._lo, self._hi - self._q)
         if np.any((margin < REACH_JOINT_MARGIN) & (margin < now - 1e-9)):
             return False
+        if self._table is not None and self._table_hand is not None:
+            # the same arm candidate with the commanded hand (the ghost): the same rule
+            low_p, low_f = self._table_lows_at(data, q, self._table_hand)
+            off = self._table_offset
+            if self._table_worse((low_p + off[0], low_f + off[1]), self._table_now_cmd):
+                return False
         fk = self._fk_data
         fk.qpos[:] = data.qpos
         fk.qpos[:7] = q
@@ -990,6 +1080,9 @@ class NeroArmIK:
             cmd = self._table_lows(fk)
             self._table_offset = (min(0.0, actual[0] - cmd[0]), min(0.0, actual[1] - cmd[1]))
             self._table_now = (cmd[0] + self._table_offset[0], cmd[1] + self._table_offset[1])
+            if self._table_hand is not None:
+                hand = self._table_lows_at(data, self._q, self._table_hand)
+                self._table_now_cmd = (hand[0] + self._table_offset[0], hand[1] + self._table_offset[1])
         rot_goal = self._rot_target
         q = self._ik(data, goal)
         if self._meets(data, q, goal, rot_goal, dt):

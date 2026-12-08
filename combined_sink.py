@@ -185,6 +185,7 @@ class CombinedNeroOrcaSink(RecordableSink):
         kinematic_hand_mirror: bool = False,
         hand_before_arm: bool = False,
         strict_hand_feedback: bool = False,
+        command_hand_table_guard: bool = False,
     ) -> None:
         """``arm_ik_options``: extra ``NeroArmIK`` keyword arguments (rotation shaping, workspace,
         reach guard, speed limits; e.g. ``arm_ik.position_first_options()``), which may also set
@@ -200,7 +201,13 @@ class CombinedNeroOrcaSink(RecordableSink):
         ``strict_hand_feedback`` (read-only mirror): a hardware Orca reading must be complete and valid
         or it is never shown as the real hand. ``connect`` raises ``HandFeedbackInvalid`` before the
         viewer opens (no default hand pose on screen); a later invalid reading (any joint: failed read,
-        out of range) is not applied to the mirror, stops the viewer and sets ``hand_feedback_error``."""
+        out of range) is not applied to the mirror, stops the viewer and sets ``hand_feedback_error``.
+        ``command_hand_table_guard`` (needs the arm IK's table guard): the commanded hand (fingers and
+        wrist, as the ghost shows it) joins the table check. Each arm step is also checked with the
+        hand command in force, and a new hand command that would take the hand below the clearance,
+        lower than the one in force, is not taken: the hand command in force is kept (ghost, sent
+        command, ``_last_hand``) until a command that keeps the clearance (or does not go lower)
+        arrives. The real-feedback check is unchanged. Off: the legacy behaviour (sim Baseline)."""
         self._scene_xml = Path(scene_xml) if scene_xml is not None else SCENE_XML
         self._camera_config = camera_config or SimCameraConfig(
             name="frontal", width=RECORD_WIDTH, height=RECORD_HEIGHT, shadows=False
@@ -218,6 +225,11 @@ class CombinedNeroOrcaSink(RecordableSink):
         self._kinematic_hand = bool(kinematic_hand_mirror)
         self._hand_before_arm = bool(hand_before_arm)
         self._strict_hand = bool(strict_hand_feedback)
+        self._command_hand_guard = bool(command_hand_table_guard)
+        self._hand_target: OrcaJointPositions | None = None  # hand command in force (guard on), wrist incl.
+        self._hand_target_sent = False  # _hand_target is a hand command taken for sending (not the mirror)
+        self.hand_table_held = False  # the last dispatch kept the hand command in force (table)
+        self.hand_table_holds = 0  # dispatches that did so
         self.hand_feedback_error: str | None = None  # strict mode: why the mirror stopped
         self.hand_send_enabled = True  # False: Orca commands are not sent (the mirror still follows)
         self._orca_wrist_override: float | None = None
@@ -320,6 +332,10 @@ class CombinedNeroOrcaSink(RecordableSink):
         self._arm_ik.capture_rest_ee(data)
         self._nero_cmd = self._home_q.copy()
         self._last_hand = self.home_position()
+        self._hand_target, self._hand_target_sent = None, False
+        if self._command_hand_guard and getattr(self._arm_ik, "_table", None) is None:
+            raise ValueError("command_hand_table_guard needs the arm IK's table guard")
+        self._arm_ik.home_table_guard = self._command_hand_guard
 
         if self._hand_before_arm:
             self._orca.connect()
@@ -567,7 +583,15 @@ class CombinedNeroOrcaSink(RecordableSink):
         return OrcaJointPositions(positions)
 
     def _wrist_deg(self) -> float:
-        """Orca wrist command (deg): ``set_orca_wrist``'s value when set (tracker mode), else the
+        """Orca wrist command in force (deg): with the command-hand table guard, the wrist of the
+        accepted hand command; otherwise the wrist input (``_wrist_input_deg``)."""
+        target = self._hand_target
+        if target is not None:
+            return float(target.data["wrist"])
+        return self._wrist_input_deg()
+
+    def _wrist_input_deg(self) -> float:
+        """Orca wrist input (deg): ``set_orca_wrist``'s value when set (tracker mode), else the
         arm IK's teleop wrist in pick mode, else 0."""
         override = self._orca_wrist_override
         if override is not None:
@@ -659,6 +683,9 @@ class CombinedNeroOrcaSink(RecordableSink):
         with self._lock:
             self._wrist_positions.reset()
             self._last_hand = self.home_position()
+            self._hand_target, self._hand_target_sent = None, False
+            if self._command_hand_guard:  # the home hand is sent below: it is the command in force
+                self._hand_target, self._hand_target_sent = self._hand_command(self._last_hand), True
             self._nero_cmd = self._home_q.copy()
             if not self._nero.hardware:
                 apply_rest_pose(self._model, self._data, self._home_q)
@@ -725,8 +752,24 @@ class CombinedNeroOrcaSink(RecordableSink):
 
     def _hand_command(self, action: OrcaJointPositions) -> OrcaJointPositions:
         positions = dict(action.data)
-        positions["wrist"] = self._wrist_deg()
+        positions["wrist"] = self._wrist_input_deg()
         return OrcaJointPositions(positions)
+
+    def _hand_qpos(self, command: OrcaJointPositions) -> dict[int, float]:
+        """Model Orca joints (qpos address -> rad) of a hand command, set as the ghost sets them."""
+        data = command.data
+        return {adr: math.radians(float(data.get(jid) or 0.0)) for jid, adr in self._orca_qpos_adr.items()}
+
+    def _command_hand_in_force(self) -> OrcaJointPositions:
+        """The hand command the hand is held at: the last one taken for sending; with the guard and
+        none taken yet, the hand stays where it is (the mirror: hardware feedback / sim state)."""
+        if self._hand_target is not None and self._hand_target_sent:
+            return self._hand_target
+        if self._command_hand_guard:
+            assert self._data is not None
+            return OrcaJointPositions({jid: math.degrees(float(self._data.qpos[adr]))
+                                       for jid, adr in self._orca_qpos_adr.items()})
+        return self._hand_command(self._last_hand or self.home_position())
 
     def _write_hand_ctrl(self, positions_deg: dict[str, float], force_wrist: bool) -> None:
         assert self._data is not None
@@ -742,13 +785,47 @@ class CombinedNeroOrcaSink(RecordableSink):
     def dispatch_action(self, action: OrcaJointPositions) -> None:
         assert self._model is not None and self._data is not None
         with self._lock:
-            self._last_hand = action
             prev_cmd = self._nero_cmd.copy()
+            guard = self._command_hand_guard and self._arm_ik is not None
+            homing = guard and self._arm_ik.homing  # a home move keeps the hand command in force
+            if guard:
+                # the arm step is checked with the hand command in force (the ghost) as well
+                in_force = self._command_hand_in_force()
+                self._arm_ik.set_table_hand(self._hand_qpos(in_force))
             if self._arm_ik is not None:
                 self._nero_cmd = self._arm_ik.solve(self._data, self._wrist_positions.snapshot())
+            command = self._hand_command(action)
+            send_hand = self.hand_send_enabled
+            if guard:
+                held = False
+                if homing:
+                    # the home path was checked with this hand: no new glove target until it ends,
+                    # nothing sent (a pose read from the mirror never becomes a command)
+                    command, send_hand = in_force, False
+                elif send_hand:
+                    # then the new hand command, on the arm command just taken
+                    held = not self._arm_ik.table_hand_allows(
+                        self._data, prev_cmd, self._nero_cmd, self._hand_qpos(in_force), self._hand_qpos(command))
+                    if held:
+                        if not self.hand_table_held:
+                            logger.warning("hand command would go below the table clearance: hand command held")
+                        self.hand_table_holds += 1
+                        command = in_force
+                    elif self.hand_table_held:
+                        logger.info("hand command keeps the table clearance again: hand follows")
+                    self._hand_target_sent = self._hand_target_sent or not held
+                    # a pose read from the mirror (no hand command taken yet) is never sent as a command
+                    send_hand = self._hand_target_sent
+                else:
+                    command = in_force  # no hand command is sent now: nothing new is taken
+                self.hand_table_held = held
+                self._hand_target = command
+                self._last_hand = command
+            else:
+                self._last_hand = action
             self._nero.send(self._nero_cmd)
-            if self.hand_send_enabled:
-                self._orca.send(self._hand_command(action))
+            if send_hand:
+                self._orca.send(command)
         # Hardware reads (Orca serial ~40 ms) stay outside the lock so the recorder's
         # get_observation() is not starved by the back-to-back teleop loop.
         self._nero.refresh()
