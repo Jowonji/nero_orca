@@ -94,6 +94,73 @@ CAMERAS: tuple[CameraSpec, ...] = (
 )
 CAMERA_BY_KEY = {c.key: c for c in CAMERAS}
 
+# D1 multiview recordings (multiview.py) add one non-policy column; the October one-view data has none.
+TIMING_KEY = "timing.monotonic_s"  # no "observation." / "action" prefix: never a policy input
+TIMING_NAMES: tuple[str, ...] = (
+    "obs_request", "obs_done", "nero_stamp", "orca_read_mid",
+    "global_host_receive", "local_host_receive", "global_device_capture", "local_device_capture",
+    "action_request", "action_done",
+)
+
+# A D1 recording is usable only after MultiViewRecorder.finalize() succeeded: recording.json
+# "status" goes "recording" -> "complete". Save / finalize failure, a killed process or a crash leave
+# it "recording" / "save_failed" / "finalize_failed", and every loading entry point refuses it.
+D1_SIDECAR = "meta/d1_multiview"
+D1_COMPLETE = "complete"
+D1_TERMINAL = (D1_COMPLETE, "save_failed", "finalize_failed")  # final: never changed once written
+
+
+def d1_problems(root) -> tuple[bool, list[str]]:
+    """(is_d1, reasons the D1 recording must not be loaded). Reads JSON only, never the data.
+
+    D1 = has the timing column or the D1 sidecar. Anything else (October one-view, earlier fake
+    two-view) is not D1 and is returned unchanged as (False, [])."""
+    import json
+    from pathlib import Path
+
+    root = Path(root)
+    info = json.loads((root / "meta" / "info.json").read_text())
+    timing = info.get("features", {}).get(TIMING_KEY)
+    side = root / D1_SIDECAR
+    if timing is None and not side.exists():
+        return False, []
+    problems = []
+    if (timing is None or timing.get("dtype") != "float64" or list(timing.get("shape", [])) != [len(TIMING_NAMES)]
+            or timing.get("names") != list(TIMING_NAMES)):
+        problems.append(f"{TIMING_KEY}: missing or not float64 shape [{len(TIMING_NAMES)}] with the contract TIMING_NAMES")
+    try:
+        rec = json.loads((side / "recording.json").read_text())
+    except (OSError, ValueError) as exc:
+        return True, problems + [f"{D1_SIDECAR}/recording.json unreadable ({type(exc).__name__})"]
+    if rec.get("status") != D1_COMPLETE:
+        problems.append(f"recording status {rec.get('status')!r}, not {D1_COMPLETE!r} (not finalized: incomplete)")
+    for k in ("save_failed", "finalize_failed"):  # a failure on record is never cleared by a later status
+        if rec.get(k):
+            problems.append(f"recording.json {k}: failure on record, not usable")
+    att = side / "attempts.jsonl"
+    bad = []
+    if not att.exists():
+        if rec.get("attempts"):
+            problems.append(f"{D1_SIDECAR}/attempts.jsonl missing ({rec['attempts']} attempts recorded)")
+    else:
+        try:
+            bad = [a.get("attempt") for a in map(json.loads, filter(str.strip, att.read_text().splitlines()))
+                   if a.get("save_error")]
+        except (OSError, ValueError) as exc:
+            problems.append(f"{D1_SIDECAR}/attempts.jsonl unreadable ({type(exc).__name__})")
+    if bad:
+        problems.append(f"attempts.jsonl: save_episode failed at attempt(s) {bad}, not usable")
+    if rec.get("accepted_episodes") != info.get("total_episodes"):
+        problems.append("recording.json accepted_episodes != info.json total_episodes")
+    return True, problems
+
+
+def require_usable(root) -> None:
+    """Raise before any loader touches an incomplete / invalid D1 recording; non-D1 data passes."""
+    _, problems = d1_problems(root)
+    if problems:
+        raise ValueError(f"{root}: D1 recording not usable, not loaded: {problems}")
+
 # Robot-side features in LeRobot's flat ``Robot`` convention (one float per joint key).
 ROBOT_STATE_FEATURES: dict[str, type] = {name: float for name in JOINT_NAMES}
 ROBOT_ACTION_FEATURES: dict[str, type] = {name: float for name in JOINT_NAMES}
@@ -158,3 +225,12 @@ class DispatchRecord:
     nero_status: str  # sent | not_sent | held | rejected
     orca_status: str
     reasons: list[str] = field(default_factory=list)
+
+
+if __name__ == "__main__":  # shell gate: python -m lerobot_integration.contract <dataset root>
+    import sys
+
+    try:
+        require_usable(sys.argv[1])
+    except (OSError, ValueError) as exc:
+        sys.exit(f"ERROR: {exc}")

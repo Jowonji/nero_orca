@@ -14,7 +14,12 @@ Base `02897f0`, branch `research/d1-l1-offline-01`. LeRobot 0.4.4 (pinned by the
 | `smoke_act.py` | Load/replay → `lerobot-train` → checkpoint → reload → offline inference → no-send robot loop |
 | `smoke_vla.py` | SmolVLA stage by stage, with the blocker for each stage it cannot run |
 | `offline_infer.py` | No-drive inference from any checkpoint on dataset frames (shape, finite, latency); the Thor tool. Exit code 1 when the result is not `pass` |
-| `server/train.sh`, `server/thor_infer.sh` | Prepared A6000 / Thor commands. **Not run** (separate approval) |
+| `multiview.py` | D1-MULTIVIEW-SERVER-02 P1: two-view recorder on `NeroOrcaRobot`, fake / replay / device camera sources, timing diagnosis, episode accept/reject, `verify` (load + replay) |
+| `deploy_check.py` | P2: deployment manifest (code SHA, file SHA-256, 24-D / camera schema) made on the dev PC, checked on the server |
+| `server/train.sh`, `server/thor_infer.sh` | A6000 / Thor commands. train.sh checked here with `DEVICE=cpu` only; **not run on a server** |
+| `server/env_check.sh`, `setup_env.sh`, `gpu_check.sh`, `make_bundle.sh`, `collect_logs.sh`, `common.sh`, `A6000_RUNBOOK.md` | P2: user-run read-only env check, isolated install (no GPU, dry run by default), CUDA check on allocated GPUs only, bundle, evidence collection, shared pre-checks, runbook (Korean) |
+| `../tests/test_lerobot_multiview.py` | 6 tests: bad episodes excluded + clean ones replay; timestamp / sequence faults vs a missing device stamp; bad observation stops dispatch; save_episode failure kept; no-send never delivered; delivered = device-received |
+| `../tests/test_lerobot_deploy_check.py` | 4 tests: full SHA only, changed / extra code file, legacy vs D1 class, bad timing contract / save_failed |
 | `../tests/test_lerobot_robot.py` | 13 tests: schema, connect opens nothing, missing/stale/readback → NaN, no-send, delegate, rejection |
 | `../tests/test_lerobot_offline_infer.py` | 2 tests: `offline_infer` exit code follows its status |
 
@@ -133,6 +138,121 @@ in both trees, but in the worktree 6 classes (`test_arm_robot_frame` ×2, `test_
 33 tests) fail in `setUpClass` and are counted as 6 errors instead of running; the remaining
 difference of 6 is not traced in these logs. They show that the failures are path-caused and that
 the suite passes at the right depth, not a test-by-test comparison.
+
+## D1-MULTIVIEW-SERVER-02 · two-view recorder (P1) and A6000 preparation (P2)
+
+Branch `research/d1-multiview-server-02`, base `725af50`. Outputs in `datasets/d1_multiview_server_02/`
+(ignored). Contract, robot adapter, `smoke_act`, `smoke_vla`, `offline_infer` reused unchanged.
+
+**Recorder** (`multiview.py`). Loop = `NeroOrcaRobot.get_observation` → action source →
+`send_action`, paced at `fps` on `time.monotonic()`. Each camera is wrapped in `TimedSource`, which
+keeps per frame: device capture stamp (camera clock, None for UVC/LeRobot cameras), host receive
+(monotonic), sequence number (else a content hash). Per step it records, in the non-policy column
+`timing.monotonic_s` (float64, 10 values, NaN = unavailable) and in
+`meta/d1_multiview/steps/attempt_NNNNNN.jsonl`: observation request/done, NERO stamp, ORCA read
+mid, both host receives, both device captures, action request/done, plus state, request,
+delivered, statuses and problems. A step is bad on: invalid observation (missing / stale /
+readback, robot.py), missing frame, frame reused, host or device stamp not increasing,
+|host receive − state stamp| or |global − local| > 1/fps, loop period off by > 0.5/fps, action
+before observation, action not delivered (label `delivered`) or request rejected. An episode is
+saved only if it ran its full length, was not aborted and has no bad step; otherwise
+`clear_episode_buffer` drops its frames and only `attempts.jsonl` + its step log stay.
+Action label per recording (`meta/d1_multiview/recording.json`): `delivered` (needs
+dispatch=delegate), `fake_request` / `replay_request` (need dispatch=no_send); the constructor
+refuses any other pairing, so a no-send step is never stored as delivered.
+`real_training_eligible` is true only for device cameras + real outputs + delivered; this branch
+never produces it. Device cameras: `device_camera_sources(zed, gemini)` wraps cameras the operator
+already connected (ZED2i left half → `global_rgb`, Gemini → `local_rgb`); not run (no camera access).
+Depth: not recorded; planned as an optional lossless side stream after the camera approval
+(RGB first, no point clouds).
+
+**P1 results (2026-12-08, this PC, CPU)** · logs in `datasets/d1_multiview_server_02/logs/`
+
+| Run | Result |
+|---|---|
+| `multiview fake --faults` (6 attempts × 30 frames, 15 fps) | attempts 0, 5 saved as episodes 0, 1; 1 local drop, 2 global reuse, 3 global skew (0.1 s), 4 abort → rejected with those reasons (before the review fixes; re-run after them as `multiview_fake_faults_r2`, 7 attempts incl. a sequence gap: 2 saved, verify pass) |
+| `verify` on it | pass: 2 episodes / 60 frames = accepted; state, action (float32) and timing (float64) equal the step log for every frame; frame_index contiguous, timestamp = index/fps; decoded image channel means within 4 of the logged ones |
+| `multiview fake --action delivered` (real-mode NeroOutput/OrcaOutput on FakeNero/FakeOrca) | 2/2 saved, verify pass |
+| `multiview replay` of episode 1 above (state, action, both views) | 1/1 saved, verify pass; state and action equal the source episode; image mean diff ≤ 1.4 after re-encode |
+| `smoke_act` on `multiview_fake_faults` | all 4 stages pass; policy inputs = the two views + state (timing column not used); losses 110.8 … 91.7 |
+| `smoke_vla` on it (rename → camera1/2, placeholder) | config_features, preprocess pass; tokenizer / train / inference blocked (no transformers, weights, CUDA) |
+| `tests.test_lerobot_multiview` | 3/3 OK |
+
+**P2 local checks** · `bash -n` on every script; `env_check.sh` on this PC (read-only); `setup_env.sh`
+dry run + refusals (no source, existing dir); `train.sh` refusals (no `GPU_IDS`, no `SMOLVLA_PATH`)
+and a full `DEVICE=cpu` ACT run (3 steps: finite losses, checkpoint SHA-256, `offline_infer` pass);
+`make_bundle.sh` from a scratch clone commit → `sha256sum -c` → unpack → `deploy_check check` pass, and
+fail on one changed parquet + a wrong code SHA; `train.sh` from the unpacked bundle (code SHA from
+`CODE_SHA`) + `collect_logs.sh` (no unmasked paths). Server environment and CUDA: **unverified**
+until the user runs `server/A6000_RUNBOOK.md`.
+
+```bash
+PY=../../../../orca_teleop/.venv/bin/python; W=datasets/d1_multiview_server_02
+export HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES=""
+$PY -m unittest tests.test_lerobot_multiview tests.test_lerobot_robot tests.test_lerobot_offline_infer
+$PY -m lerobot_integration.multiview fake --out $W/lerobot/multiview_fake_faults --frames 30 --faults
+$PY -m lerobot_integration.multiview verify --root $W/lerobot/multiview_fake_faults --out $W/runs/verify_multiview_fake_faults.json
+$PY -m lerobot_integration.multiview fake --out $W/lerobot/multiview_fake_delivered --frames 30 --action delivered
+$PY -m lerobot_integration.multiview replay --replay $W/lerobot/multiview_fake_faults --episode 1 --out $W/lerobot/multiview_replay
+$PY -m lerobot_integration.smoke_act --dataset $W/lerobot/multiview_fake_faults --run $W/runs/act_multiview_fake
+PATH=$(dirname $PY):$PATH POLICY=act DEVICE=cpu STEPS=3 LOG_FREQ=1 BATCH=2 WORKERS=0 \
+  DATA_ROOT=$PWD/$W/lerobot/multiview_fake_faults OUT=$PWD/$W/runs/train_sh_act_cpu bash lerobot_integration/server/train.sh
+```
+
+**Independent review fixes (BLOCKER, 2026-12-08).** P1: observation and frames are diagnosed
+before `send_action`; the first bad observation ends the episode with no action sent. Required
+host stamps must be finite and inside the observation window; ORCA window / NERO stamp causal;
+action stamps after the observation. Source sequence contract (`contiguous` / `increasing` /
+`none`) catches gaps, reuse and reversal. Device capture: None = not provided (allowed, logged), a
+provided non-finite value = fault; device clocks are never compared with host time or each other
+(camera-state skew uses the ORCA read window, host clock). `save_episode` failure: reason in
+`attempts.jsonl` + `recording.json["save_failed"]`, the recorder refuses further episodes and
+`finalize`, `verify` fails, nothing is deleted. `TIMING_KEY` / `TIMING_NAMES` moved to contract.py
+(additive). P2: install (`setup_env.sh`, no GPU, pip config ignored, own pip cache) separated from
+`gpu_check.sh` (GPU_IDS validated against nvidia-smi, exactly that many devices); `train.sh`
+pre-validates GPU_IDS, SMOLVLA_PATH (absolute local dir, config + weights, VLM in the approved
+HF_HOME cache), RENAME_MAP, ACT backbone cache, and refuses existing OUT sidecars; manifest needs
+the full 40-hex SHA and hashes every code file; datasets classified `legacy_one_view` /
+`d1_multiview_timing`; make_bundle resolves relative PY / BUNDLE (keeping a venv symlink) and moves
+a complete bundle only; RUNBOOK: env_check.sh shipped alone with its hash, checksum-gated unpack,
+masking is not a security guarantee. Evidence: `logs/unittest_multiview_review_fix.log`,
+`logs/unittest_deploy_check_review_fix.log`, `logs/p1_review_fix_cli.log`,
+`logs/p2_review_fix_checks.log` (scratch-only simulation). ACT CPU training was not rerun.
+
+**Second review fixes (3 BLOCKERs, 2026-12-08).** (1) GPU: on the CUDA path no script sets or
+changes `CUDA_VISIBLE_DEVICES`; it must already be set by the scheduler / the user per the approval,
+`GPU_IDS` must equal it exactly and be listed by nvidia-smi (`common.sh validate_gpu_allocation`);
+unset, empty or different -> stop. (2) RUNBOOK steps 1 and 2 run as `bash -u <<'EOF'` blocks
+with an explicit `|| exit 1` per command (no reliance on `set -e`, which `( ... ) || echo`
+disabled), check against the separately recorded hashes of `env_check.sh` / `SHA256SUMS`, unpack
+only the tars listed in the verified `SHA256SUMS` whose members stay in their folder, into a new
+`DEPLOY` made with `mkdir` (existing path refused); the blocks themselves were run with failure
+inputs (`logs/p2_review2_checks.{sh,log}`). (3) `recording.json["status"]` goes `recording` ->
+`complete` only at the end of a successful `finalize` (`save_failed` / `finalize_failed`
+otherwise; a killed process leaves `recording`); `contract.require_usable` (JSON only, also
+checks the timing column float64 shape [10] + names) refuses an incomplete D1 recording before
+any loader in replay_rig, verify, smoke_act, smoke_vla, offline_infer, train.sh, and through
+`deploy_check` in make_bundle / server check. Non-D1 data (October one-view) is unchanged.
+`multiview_fake_faults_r2` predates the status field and is now refused; `multiview_fake_faults_r3`
+(same 7-attempt plan, 2 saved, verify pass) replaces it.
+
+**Third review fixes and operating scope (2026-12-08).** (1) The initial ACT / SmolVLA smokes are
+**single-GPU only**: `GPU_IDS` / `CUDA_VISIBLE_DEVICES` must name one GPU and `GPUS` must be 1
+(`common.sh require_single_gpu`, in `gpu_check.sh` and `train.sh`); the accelerate branch was
+removed; multi-GPU is a follow-up research item. The scheduler visibility rule is unchanged.
+(2) Bundle archive names: `code.tar`, `manifest.json`, `data_<name>.tar` with
+`<name>` = `[A-Za-z0-9][A-Za-z0-9._-]*`; `make_bundle.sh` refuses other dataset folder names, and the
+RUNBOOK deploy block refuses any `SHA256SUMS` line that is not `<64 hex>  <allowed name>`, unpacks
+exactly the names of the verified lines and re-checks each tar's hash right before unpacking.
+(3) `complete`, `save_failed`, `finalize_failed` are final (`contract.D1_TERMINAL`):
+`record_episode` / `finalize` are refused once one is reached, so a second `finalize` cannot turn a
+failure into `complete`; the common gate also refuses any failure on record (`save_failed` /
+`finalize_failed` key, `save_error` in `attempts.jsonl`) whatever the status says. Evidence:
+`logs/unittest_review3.log`, `logs/p2_review3_checks.{sh,log}`.
+
+Open after camera approval: real camera modes and sizes, device time bases (capture → host
+offset), simultaneous load and sustained write rate at 15 fps, image-writer threads vs loop jitter
+(the replay run showed 35–42 ms observation stalls before frames were pre-decoded), depth side stream.
 
 ## Needs separate approval (prepared, not done)
 

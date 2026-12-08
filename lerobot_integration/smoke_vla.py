@@ -29,7 +29,7 @@ from pathlib import Path
 
 import torch
 
-from .contract import N_JOINTS
+from .contract import N_JOINTS, require_usable
 from .smoke_act import versions
 
 VLM = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
@@ -141,6 +141,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--rename", default="{}", help="JSON dataset key -> policy key")
     args = ap.parse_args()
+    require_usable(args.dataset)  # incomplete D1 recording: refused before any loader
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
     repo_id = args.repo_id or f"local/{args.dataset.name}"

@@ -32,7 +32,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from .contract import CAMERAS, JOINT_NAMES, N_JOINTS
+from .contract import CAMERAS, JOINT_NAMES, N_JOINTS, require_usable
 
 VENV_BIN = Path(sys.executable).parent
 TINY_ACT = [
@@ -239,6 +239,7 @@ def main() -> None:
     args = ap.parse_args()
     if args.run.exists():
         raise SystemExit(f"{args.run} exists; choose a new --run")
+    require_usable(args.dataset)  # incomplete D1 recording: refused before any loader / output
     args.run.mkdir(parents=True)
     repo_id = args.repo_id or f"local/{args.dataset.name}"
     report: dict = {"task": "D1-L1-OFFLINE-01 ACT smoke", "started": time.strftime("%F %T"),

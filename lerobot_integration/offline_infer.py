@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .contract import N_JOINTS
+from .contract import N_JOINTS, require_usable
 from .smoke_act import _to_hwc_uint8, versions
 
 
@@ -27,6 +27,7 @@ def run(ckpt: Path, root: Path, repo_id: str, device: str, frames: int) -> dict:
     from lerobot.policies.factory import get_policy_class, make_pre_post_processors
     from lerobot.utils.control_utils import predict_action
 
+    require_usable(root)  # incomplete D1 recording: refused before the policy / dataset loaders
     cfg = PreTrainedConfig.from_pretrained(ckpt)
     cfg.device = device
     policy = get_policy_class(cfg.type).from_pretrained(ckpt, config=cfg).to(device).eval()
