@@ -268,6 +268,15 @@ class CombinedNeroOrcaSink(RecordableSink):
     def output_modes(self) -> dict[str, str]:
         return {"nero": self._nero.mode, "orca": self._orca.mode}
 
+    def set_orca_sample_callback(self, callback) -> bool:
+        """Call ``callback(sample)`` after every hardware Orca reading (read-only driver: 17-axis
+        evidence, ``hardware.orca_sample``). False if the Orca device does not provide samples."""
+        device = self._orca._device
+        if device is None or not hasattr(device, "on_sample"):
+            return False
+        device.on_sample = callback
+        return True
+
     @property
     def orca_readback_issues(self) -> dict[str, dict]:
         """Joints of the last hardware Orca reading that are not a valid pose (read-only driver)."""

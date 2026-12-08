@@ -391,10 +391,14 @@ def _strict_feetech_positions(client) -> tuple[np.ndarray, np.ndarray, np.ndarra
 
     n = len(client.motor_ids)
     pos = np.full(n, np.nan, dtype=np.float64)
+    ticks: list[int | None] = [None] * n  # signed integer ticks of this READ (None = no response)
     for i, motor_id in enumerate(client.motor_ids):
         raw, result, error = client.packet_handler.read2ByteTxRx(motor_id, SMS_STS_PRESENT_POSITION_L)
         if result == COMM_SUCCESS and error == 0:
-            pos[i] = client._normalize_position(client.packet_handler.scs_tohost(raw, 15)) * client.pos_scale
+            ticks[i] = int(client._normalize_position(client.packet_handler.scs_tohost(raw, 15)))
+            pos[i] = ticks[i] * client.pos_scale
+    client.last_position_ticks = ticks  # evidence: the integers behind ``pos``, same READ
+    client.position_reads = getattr(client, "position_reads", 0) + 1
     return pos, np.zeros(n), np.zeros(n)
 
 
@@ -464,6 +468,43 @@ def orca_readback_issues(hand, motor_pos, joint_deg: dict) -> dict:
         info["kind"] = "comm" if reason.startswith("no position") else "range"
         issues[joint] = info
     return issues
+
+
+def _finite_or_none(value) -> float | None:
+    return float(value) if value is not None and np.isfinite(float(value)) else None
+
+
+def orca_sample(hand, seq: int, t_start: float, t_read: float, t_wall: float, ticks, motor_pos, sdk_deg: dict,
+                published_deg: dict, issues: dict, bus_reads: int) -> dict:
+    """One reading as evidence, every motor kept apart: response (signed integer tick, or missing),
+    SDK wrap and corrected motor value, the SDK joint conversion, the published value (missing when
+    INVALID) and the reason. Missing values are ``None``. ``t_*`` are ``time.monotonic()`` (start of
+    the reading, after the position READ) and ``time.time()`` at the start."""
+    cfg = hand.config
+    wraps = hand._wrap_offsets_dict or {}
+    motors = []
+    for idx, motor_id in enumerate(cfg.motor_ids):
+        joint = cfg.motor_to_joint_dict.get(motor_id)
+        tick = ticks[idx] if idx < len(ticks) else None
+        raw = float(motor_pos[idx])
+        wrap = float(wraps.get(motor_id, 0.0))
+        lo, hi = hand.motor_limits_dict[motor_id]
+        info = issues.get(joint)
+        motors.append({
+            "motor_id": int(motor_id), "joint": joint,
+            "response": tick is not None,
+            "tick": tick,  # signed integer (scs_tohost bit 15), 4096 per turn
+            "raw_rad": _finite_or_none(raw),
+            "wrap_rad": wrap, "corrected_rad": _finite_or_none(raw - wrap),
+            "motor_limits_rad": [lo, hi], "joint_rom_deg": list(cfg.joint_roms_dict.get(joint) or []),
+            "sdk_joint_deg": _finite_or_none(sdk_deg.get(joint)),
+            "published_deg": _finite_or_none(published_deg.get(joint)),
+            "valid": info is None,
+            "kind": None if info is None else info["kind"],
+            "reason": None if info is None else info["reason"],
+        })
+    return {"seq": seq, "t_mono_start": t_start, "t_mono_read": t_read, "t_wall_start": t_wall,
+            "bus_reads": bus_reads, "valid": not issues, "motors": motors}
 
 
 def format_orca_issue(info: dict) -> str:
@@ -545,6 +586,9 @@ class ReadOnlyOrcaHand:
         self._client = None
         self.readback_issues: dict[str, dict] = {}  # joint -> diagnostics of the last reading
         self._reported: frozenset | None = None
+        self.last_sample: dict | None = None  # 17-axis evidence of the last reading (``orca_sample``)
+        self.on_sample = None  # optional callback(sample) after every reading, valid or not
+        self._seq = 0
 
     def _open_port(self, port_handler) -> bool:
         return port_handler.openPort()
@@ -576,17 +620,29 @@ class ReadOnlyOrcaHand:
             raise RuntimeError("read-only Orca not connected")
         from orca_core import OrcaJointPositions
 
+        self._seq += 1
+        reads0 = getattr(self._client, "position_reads", 0)
+        t_start, t_wall = time.monotonic(), time.time()
         self._hand._motor_client = self._client
         try:
             # = OrcaHand.get_joint_position(), with the motor reading kept for the validity check
             motor_pos = self._hand.get_motor_pos()
+            ticks = list(getattr(self._client, "last_position_ticks", [None] * len(motor_pos)))
+            t_read = time.monotonic()
+            # (the first conversion also READs once more inside the SDK to choose the wrap offsets)
             deg = dict(OrcaJointPositions.from_dict(self._hand._motor_to_joint_pos(motor_pos)).as_dict())
         finally:
             self._hand._motor_client = None
+        sdk_deg = dict(deg)
         issues = orca_readback_issues(self._hand, motor_pos, deg)
         for joint in issues:  # never published as a real pose: NaN is the invalid-joint value downstream
             deg[joint] = float("nan")
         self.readback_issues = issues
+        self.last_sample = orca_sample(self._hand, self._seq, t_start, t_read, t_wall, ticks, motor_pos,
+                                       sdk_deg, deg, issues,
+                                       bus_reads=getattr(self._client, "position_reads", 0) - reads0)
+        if self.on_sample is not None:
+            self.on_sample(self.last_sample)
         key = frozenset((joint, info["kind"]) for joint, info in issues.items())
         if key != self._reported:
             self._reported = key

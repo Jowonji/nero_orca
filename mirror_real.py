@@ -24,9 +24,13 @@ joint. A joint that moves the wrong way needs ``NERO_JOINT_SIGN`` in
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import logging
 import math
+import threading
 import time
+from pathlib import Path
 
 import numpy as np
 from orca_core import OrcaHandConfig
@@ -64,6 +68,42 @@ def _check_viewer(sink: CombinedNeroOrcaSink) -> None:
         raise MirrorViewerError(f"mirror viewer stopped on an error ({err!r}); nothing was written to the hand") from err
 
 
+class OrcaEvidenceWriter:
+    """``--orca-evidence``: every Orca reading (valid or not, incl. the first) as one JSON line, all 17
+    motors with the same ``seq`` / monotonic time. A new local file only: an existing path is refused."""
+
+    SCHEMA = "orca_readback_evidence/1"
+
+    def __init__(self, path: str) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = open(self.path, "x", encoding="utf-8")  # never overwrite an existing log
+        self._lock = threading.Lock()
+        self.samples = 0
+
+    def header(self, config) -> None:
+        calib = Path(config.calibration_path)
+        self._write({"type": "header", "schema": self.SCHEMA, "t_wall": time.time(), "t_mono": time.monotonic(),
+                     "config_path": str(config.config_path), "calibration_path": str(calib),
+                     "calibration_sha256": hashlib.sha256(calib.read_bytes()).hexdigest(),
+                     "motor_ids": [int(m) for m in config.motor_ids]})
+
+    def sample(self, sample: dict) -> None:
+        self._write({"type": "sample", **sample})
+        self.samples += 1
+
+    def _write(self, record: dict) -> None:
+        with self._lock:
+            if self._file.closed:
+                return
+            self._file.write(json.dumps(record, allow_nan=False) + "\n")
+            self._file.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            self._file.close()
+
+
 class _WavingFakeNero(FakeNero):
     """Fake arm that sways joints 1 and 4 around rest so the mirror visibly moves."""
 
@@ -99,7 +139,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--orca-model-path", default=None, help="orca_core hand model dir")
     parser.add_argument("--print-hz", type=float, default=2.0)
     parser.add_argument("--fake", action="store_true", help="fake devices, no hardware needed")
+    parser.add_argument("--orca-evidence", metavar="NEW.jsonl", default=None,
+                        help="local diagnostic output: every Orca reading (17 motors, raw ticks, seq, monotonic "
+                             "time) as JSON lines; must be a new file")
     args = parser.parse_args(argv)
+    if args.orca_evidence and (args.orca == "sim" or args.fake):
+        parser.error("--orca-evidence needs the hardware Orca (shadow, not --fake)")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     nero_device = orca_device = None
@@ -119,6 +164,17 @@ def main(argv: list[str] | None = None) -> None:
         strict_hand_feedback=args.orca != "sim",  # no default/held hand pose shown as the real hand
     )
     period = 1.0 / max(args.print_hz, 0.1)
+    evidence = None
+    if args.orca_evidence:
+        try:
+            evidence = OrcaEvidenceWriter(args.orca_evidence)
+        except FileExistsError:
+            raise SystemExit(f"--orca-evidence {args.orca_evidence}: file exists (never overwritten)") from None
+        evidence.header(sink._orca.config)
+        if not sink.set_orca_sample_callback(evidence.sample):
+            evidence.close()
+            raise SystemExit("--orca-evidence: this Orca device provides no readback samples")
+        print(f"Orca readback evidence -> {evidence.path}")
     try:  # close() also after a partial connect: it releases what was opened, writes nothing
         try:
             sink.connect()
@@ -141,6 +197,9 @@ def main(argv: list[str] | None = None) -> None:
         pass
     finally:
         sink.close()
+        if evidence is not None:
+            evidence.close()
+            print(f"Orca readback evidence: {evidence.samples} sample(s) in {evidence.path}")
 
 
 if __name__ == "__main__":
