@@ -38,6 +38,11 @@ NERO_FEEDBACK_TIMEOUT = 0.25  # s; older joint feedback → hold, don't send
 NERO_CONNECT_TIMEOUT = 3.0
 NERO_HOME_TIMEOUT = 20.0
 NERO_HOME_TOLERANCE = 0.03  # rad
+ORCA_CLOSE_WAIT_S = 5.0  # close() waits this long for a hand send in progress
+
+
+class OrcaSendBlocked(RuntimeError):
+    """A hand goal write was refused because the hand output is blocked (stop, fault, close)."""
 
 
 class NeroDevice(Protocol):
@@ -143,18 +148,71 @@ class OrcaCoreHand:
         self._hand = OrcaHand(model_path)
         self.config = self._hand.config
         self._enabled = False
+        self._closed = False  # released: torque off confirmed by the SDK call and the host port closed
+        self._close_requested = False  # close() started: no goal set except close()'s own zero move
+        self._zero_move_active = False  # close() is running its (Baseline) zero move, holding _tx_lock
+        self._motion_blocked: str | None = None  # latched by block_motion(): no further goal set
+        # Release state (close()): OPEN → RELEASED, or WAIT_TIMEOUT / BUS_BUSY / CLEANUP_FAILED with
+        # ``close_reason``. Never back to OPEN: no reconnect, no goal. Host (port) and SDK results are
+        # reported separately; the device's real torque / pose is never inferred from them.
+        self.release_state = "OPEN"
+        self.close_reason: str | None = None
+        self._release_attempted = False  # close() was called before (only the first may zero-move)
+        self._torque_off_done = False  # SDK disable_torque() returned (every motor acknowledged)
+        # SDK disconnect reported success with the host port closed. Only this confirms the cleanup: a
+        # host port the SDK closed before reporting a failure is not a confirmed release.
+        self._disconnect_confirmed = False
+        # Readback: one strict sample = (degrees with failed / invalid joints NaN, issues by joint).
+        self.readback_issues: dict[str, dict] = {}
+        self._reported: frozenset | None = None
+        # Transport boundary. The SDK prepares a goal (joint → motor conversion, wrap offsets) and then
+        # enters ``_set_motor_pos``, which writes one goal set (Feetech: one packet per motor) under the
+        # SDK motor lock; every joint-space move (sends, each waypoint, neutral / zero moves,
+        # calibration steps) goes through it. The latch is checked under ``_tx_lock`` at that entry, so
+        # a stop that completed before a goal set entered the transport always refuses it, however far
+        # its preparation had gone. close() holds the same lock, then the SDK motor lock (reads too).
+        # Lock order: (OrcaOutput send lock →) _tx_lock → SDK motor lock; the SDK never calls
+        # ``_set_motor_pos`` while holding its motor lock.
+        self._tx_lock = threading.RLock()  # re-entrant: close()'s zero move enters the transport
+        sdk_tx = self._hand._set_motor_pos
+
+        def guarded_tx(*args, **kwargs):
+            with self._tx_lock:
+                if self._closed or (self._close_requested and not self._zero_move_active):
+                    raise OrcaSendBlocked("Orca hand closing: goal set not written")
+                if self._motion_blocked is not None:
+                    raise OrcaSendBlocked(f"Orca motion blocked ({self._motion_blocked}): goal set not written")
+                return sdk_tx(*args, **kwargs)
+
+        self._hand._set_motor_pos = guarded_tx
+
+    def block_motion(self, reason: str) -> None:
+        """Latch: no goal set enters the transport after this returns (sends, remaining waypoints, the
+        close-time zero move). A goal set already in the transport completes. No lock, no logging:
+        safe from a signal handler. Torque is not changed here."""
+        if self._motion_blocked is None:
+            self._motion_blocked = str(reason)
+
+    def request_close(self) -> None:
+        """close() is coming: from now no goal set enters the transport (except close()'s own Baseline
+        zero move) and no reading starts. Attribute write only."""
+        self._close_requested = True
 
     def connect(self) -> None:
         ok, message = self._hand.connect()
         if not ok:
             raise RuntimeError(f"Orca hand failed to connect: {message}")
         logger.info("Orca hand connected (%s)", message)
-        # Feetech: one GroupSyncRead (~5 ms) instead of 51 per-register reads (~40 ms).
-        # Same scaling, and it falls back to per-motor reads on failure.
         client = getattr(self._hand, "_motor_client", None)
-        if hasattr(client, "read_pos_vel_cur_sync"):
-            client.read_pos_vel_cur = client.read_pos_vel_cur_sync
-            logger.info("Orca hand feedback: Feetech sync read")
+        if not (hasattr(client, "packet_handler") and hasattr(client, "motor_ids")):
+            raise RuntimeError(f"Orca real feedback needs the Feetech strict reader; client {type(client).__name__} "
+                               "not supported")
+        # Every SDK position read (feedback, waypoint start, wrap offsets) goes through the strict
+        # per-motor READ: a failed motor is NaN. The SDK's own reads leave 0 for a failed motor (a
+        # finite, wrong angle), and aliasing read_pos_vel_cur to its sync read made the sync read's
+        # failure fallback call itself. Positions only (velocity / current are zeros, unused here).
+        client.read_pos_vel_cur = lambda c=client: _strict_feetech_positions(c)
+        logger.info("Orca hand feedback: strict per-motor reads (failed motor = invalid)")
         if not self._hand.calibrated:
             logger.warning(
                 "Orca hand is NOT calibrated (%s): joint readings are unreliable, and "
@@ -162,8 +220,37 @@ class OrcaCoreHand:
                 self.config.calibration_path,
             )
 
+    def read_sample(self) -> tuple[dict[str, float], dict[str, dict]]:
+        """One strict reading: (degrees by joint, issues by joint) of the same READ. A joint whose motor
+        did not answer, is outside its calibrated range after the SDK wrap, or is not finite is NaN in
+        the degrees and explained in the issues; a valid reading (0 included) is kept as read."""
+        if self._close_requested or self._closed:
+            raise RuntimeError("Orca hand closing: not read")
+        from orca_core import OrcaJointPositions
+
+        with self._hand._motor_lock:  # = get_joint_position(), keeping the motor reading
+            motor_pos = np.asarray(self._hand.get_motor_pos(), dtype=np.float64)
+            deg = dict(OrcaJointPositions.from_dict(self._hand._motor_to_joint_pos(motor_pos)).as_dict())
+        issues = orca_readback_issues(self._hand, motor_pos, deg)
+        for joint in issues:  # never published as a real pose
+            deg[joint] = float("nan")
+        for joint in self.config.joint_ids:  # a joint the reading did not produce at all
+            if joint not in deg:
+                deg[joint] = float("nan")
+                issues[joint] = {"joint": joint, "kind": "comm", "reason": "joint missing from the reading"}
+        self.readback_issues = issues
+        key = frozenset((joint, info["kind"]) for joint, info in issues.items())
+        if key != self._reported:
+            self._reported = key
+            for info in issues.values():
+                logger.warning("Orca readback %s", info.get("reason") if "motor_id" not in info
+                               else format_orca_issue(info))
+            if not issues:
+                logger.info("Orca readback valid on all %d joints", len(deg))
+        return deg, issues
+
     def read_deg(self) -> dict[str, float]:
-        return dict(self._hand.get_joint_position().as_dict())
+        return self.read_sample()[0]
 
     def enable(self) -> None:
         self._hand.init_joints()  # torque on, calibrate if needed, move to neutral
@@ -171,16 +258,128 @@ class OrcaCoreHand:
         logger.warning("Orca hand torque ENABLED")
 
     def send_deg(self, positions: object, num_steps: int = 1) -> None:
+        if self._closed or self._close_requested or self._motion_blocked is not None:  # early refusal
+            raise OrcaSendBlocked(f"Orca motion blocked ({self._motion_blocked or 'closing'}): send refused")
         self._hand.set_joint_positions(positions, num_steps=num_steps)
 
-    def close(self) -> None:
+    def _host_port_open(self, client) -> bool | None:
+        """Host side only: is the serial port still open (None: cannot tell)."""
+        ph = getattr(client, "port_handler", None)
+        if ph is None:
+            return None
+        ser = getattr(ph, "ser", None)
+        return bool(getattr(ph, "is_open", False)) or bool(ser is not None and getattr(ser, "is_open", False))
+
+    def _fail(self, state: str, reason: str) -> bool:
+        self.release_state, self.close_reason = state, reason
+        logger.error("Orca close INCOMPLETE (%s): %s", state, reason)
+        return False
+
+    def close(self, timeout: float | None = None, zero_move: bool = True) -> bool:
+        """Release the hand: (Baseline, first attempt, not stopped) zero move, SDK torque off,
+        SDK disconnect, owning the transport and the SDK I/O lock (no read or goal set overlaps).
+
+        True only once released: the SDK torque off returned, the SDK disconnect reported success
+        and the host port is closed. Otherwise False with ``release_state`` / ``close_reason`` kept
+        until a later call succeeds:
+
+        - WAIT_TIMEOUT: a goal set or a reading still held a lock after ``timeout``; nothing touched.
+        - BUS_BUSY: the port is marked in use outside any call (stuck after an exception); no I/O.
+        - CLEANUP_FAILED: an SDK step raised, reported failure or left the host port open.
+
+        Calling again repeats only the steps not yet confirmed (torque off, then disconnect), never
+        a zero move, a goal or a reconnect. The device's real torque / pose stays unconfirmed in
+        every case, and an SDK call that never returns (its torque off retries forever) is not
+        bounded by ``timeout``. ``zero_move=False``: the caller's close request is not its first
+        (e.g. ``OrcaOutput`` timed out before reaching here): no zero move on this call either."""
+        if self._closed:
+            return True
+        self._close_requested = True
+        # only the very first close request may run the zero move, never a retry
+        first = zero_move and not self._release_attempted
+        self._release_attempted = True
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+
+        def left() -> float:
+            return -1 if deadline is None else max(0.0, deadline - time.monotonic())
+
+        if not self._tx_lock.acquire(timeout=left()):
+            return self._fail("WAIT_TIMEOUT", "a goal set still in the transport: nothing released "
+                                              "(host port open, torque not switched off by this process)")
         try:
-            if self._enabled:
+            if self._closed:
+                return True
+            if not self._hand._motor_lock.acquire(timeout=left()):
+                return self._fail("WAIT_TIMEOUT", "an SDK read / write still holds the bus: nothing released "
+                                                  "(host port open, torque not switched off by this process)")
+            try:
+                return self._release_locked(first)
+            finally:
+                self._hand._motor_lock.release()
+        finally:
+            self._tx_lock.release()
+
+    def _release_locked(self, first: bool) -> bool:
+        client = getattr(self._hand, "_motor_client", None)
+        if client is None:  # never connected (or the SDK dropped it on a failed connect)
+            self._closed, self.release_state, self.close_reason = True, "RELEASED", None
+            return True
+
+        def busy() -> bool:
+            ph = getattr(client, "port_handler", None)
+            return bool(getattr(ph, "is_using", False))
+
+        if busy():
+            return self._fail("BUS_BUSY", "serial port marked in use outside any call (stuck after an "
+                                          f"exception?): no I/O; host port_open={self._host_port_open(client)}, "
+                                          "device state unknown")
+        if self._enabled and first and self._motion_blocked is None:
+            self._zero_move_active = True  # Baseline teardown only: never after a stop / fault / failure
+            try:
                 self._hand.set_zero_position()
+            except OrcaSendBlocked:  # stopped during the zero move: no further waypoint
+                pass
+            except Exception as exc:
+                logger.exception("Orca close: zero move failed")
+                return self._fail("CLEANUP_FAILED", f"zero move raised {exc!r}: torque not switched off; "
+                                                    f"host port_open={self._host_port_open(client)}, device "
+                                                    "state unknown")
+            finally:
+                self._zero_move_active = False
+        elif self._enabled and first:
+            logger.warning("Orca close: no zero move (motion blocked: %s); torque released at the current pose",
+                           self._motion_blocked)
+        if self._enabled and not self._torque_off_done:
+            if busy():
+                return self._fail("BUS_BUSY", "serial port in use after the zero move: no torque off; host "
+                                              f"port_open={self._host_port_open(client)}, device state unknown")
+            try:
                 self._hand.disable_torque()
-            self._hand.disconnect()
-        except Exception:
-            logger.exception("Orca hand close failed")
+            except Exception as exc:
+                logger.exception("Orca close: SDK torque off failed")
+                return self._fail("CLEANUP_FAILED", f"SDK torque off raised {exc!r}: not confirmed; host "
+                                                    f"port_open={self._host_port_open(client)}, device state "
+                                                    "unknown")
+            self._torque_off_done = True  # SDK: every motor acknowledged (it retries until they do)
+        if not self._disconnect_confirmed:  # repeated until the SDK confirms, even with the host port closed
+            if busy():
+                return self._fail("BUS_BUSY", "serial port in use: disconnect not attempted; host "
+                                              f"port_open={self._host_port_open(client)}, device state unknown")
+            try:
+                result = self._hand.disconnect()
+            except Exception as exc:  # the SDK converts its own exceptions; anything else lands here
+                result = (False, repr(exc))
+            ok, message = (result if isinstance(result, tuple) and len(result) == 2
+                           else (False, f"unexpected SDK disconnect result {result!r}"))
+            port_open = self._host_port_open(client)
+            if not ok or port_open is not False or getattr(client, "_connected", False):
+                torque = "torque off acknowledged by SDK" if self._torque_off_done else "torque not confirmed"
+                return self._fail("CLEANUP_FAILED", f"SDK disconnect returned ({ok}, {message!r}); host "
+                                                    f"port_open={port_open}; {torque}; device state unknown")
+            self._disconnect_confirmed = True
+        self._closed, self.release_state, self.close_reason = True, "RELEASED", None
+        logger.info("Orca hand released (SDK torque off returned, host port closed; device state not read back)")
+        return True
 
 
 class NeroOutput:
@@ -299,11 +498,47 @@ class OrcaOutput:
             raise ValueError(f"orca output {mode!r} needs a device")
         self.mode = mode
         self._device = device
-        self._deg: dict[str, float] | None = None
+        # The last reading as one value: (degrees, issues of that same reading). Readers on two threads
+        # (control loop, viewer) each replace it whole, so degrees and validity never mix samples.
+        self._sample: tuple[dict[str, float], dict[str, dict]] | None = None
+        # Final send boundary: every hand command passes send(); block_sends() latches it closed.
+        self._send_lock = threading.Lock()
+        self._blocked: str | None = None
+        self._closing = False  # close() started: no new send (a Baseline close keeps its zero move)
+        self._closed = False
+        self.close_incomplete: str | None = None  # why close() has not released the hand (first reason kept)
+        self._close_calls = 0  # close() requests; only the first may lead to the device's zero move
+        self._first_close_failure: str | None = None
+        self._outer_timeout = False  # the last close() timed out on the send lock (device not reached)
+        self.send_counts = {"attempts": 0, "refused": 0, "device_sends": 0, "interrupted": 0}
 
     @property
     def hardware(self) -> bool:
         return self.mode != "sim"
+
+    @property
+    def send_blocked(self) -> str | None:
+        """Why hand commands are refused (None while sends are allowed)."""
+        return self._blocked
+
+    def block_sends(self, reason: str, wait: bool = True, timeout: float | None = None) -> bool:
+        """Latch the hand output closed (never reopened). After this returns no send starts and no
+        goal set enters the device transport (a send still preparing is refused at the transport
+        entry); only a goal set already in the transport completes. The device also skips its
+        close-time zero move. ``wait``: also return only once a send in progress has returned (False on
+        timeout); never used from callbacks. ``wait=False`` takes no lock and does not log (signal
+        handler, viewer thread). Torque is unchanged."""
+        if self._blocked is None:
+            self._blocked = str(reason)
+        block = getattr(self._device, "block_motion", None)
+        if block is not None:
+            block(self._blocked)
+        if not wait:
+            return True
+        if not self._send_lock.acquire(timeout=-1 if timeout is None else timeout):
+            return False
+        self._send_lock.release()
+        return True
 
     @property
     def config(self) -> object | None:
@@ -318,30 +553,116 @@ class OrcaOutput:
             self._device.enable()
         self.refresh()
 
-    def refresh(self) -> dict[str, float] | None:
+    def read_sample(self) -> tuple[dict[str, float], dict[str, dict]] | None:
+        """Read the hand now: (degrees, issues) of this one reading, also kept as the last sample.
+        Validating drivers report failed / invalid joints as NaN plus an issue; others: no issues."""
         if not self.hardware:
             return None
         assert self._device is not None
-        self._deg = self._device.read_deg()
-        return self._deg
+        read = getattr(self._device, "read_sample", None)
+        if read is not None:  # OrcaCoreHand: degrees and issues of the same reading
+            deg, issues = read()
+        else:  # read-only / fake drivers: an invalid joint is NaN in this reading; their issues are kept
+            deg = self._device.read_deg()  # as reported (a reported issue is never dropped: conservative)
+            issues = getattr(self._device, "readback_issues", None) or {}
+        sample = (dict(deg), dict(issues))
+        self._sample = sample
+        return dict(sample[0]), dict(sample[1])
+
+    def refresh(self) -> dict[str, float] | None:
+        sample = self.read_sample()
+        return None if sample is None else sample[0]
 
     @property
     def deg(self) -> dict[str, float] | None:
-        return None if self._deg is None else dict(self._deg)
+        sample = self._sample
+        return None if sample is None else dict(sample[0])
 
     @property
     def readback_issues(self) -> dict[str, dict]:
-        """Per-joint diagnostics of the last reading from a validating driver (empty otherwise)."""
-        return dict(getattr(self._device, "readback_issues", None) or {})
+        """Per-joint diagnostics of the last reading (same sample as ``deg``; empty if none)."""
+        sample = self._sample
+        return {} if sample is None else dict(sample[1])
 
-    def send(self, positions: object, num_steps: int = 1) -> None:
-        if self.mode == "real":
+    def send(self, positions: object, num_steps: int = 1) -> bool:
+        """Send one hand command in real mode. False: refused (blocked) or stopped mid-move."""
+        with self._send_lock:
+            self.send_counts["attempts"] += 1
+            if self._blocked is not None or self._closing:
+                self.send_counts["refused"] += 1
+                return False
+            if self.mode != "real":
+                return True
             assert self._device is not None
-            self._device.send_deg(positions, num_steps=num_steps)
+            try:
+                self._device.send_deg(positions, num_steps=num_steps)
+            except OrcaSendBlocked:  # blocked while this send was in progress
+                self.send_counts["interrupted"] += 1
+                return False
+            self.send_counts["device_sends"] += 1
+            return True
 
-    def close(self) -> None:
-        if self._device is not None and self.hardware:
-            self._device.close()
+    def begin_close(self) -> None:
+        """Close requested: no new send from now on, and the device refuses further goal sets except
+        its own close-time zero move (Baseline). Attribute writes only; no lock."""
+        self._closing = True
+        request = getattr(self._device, "request_close", None)
+        if request is not None:
+            request()
+
+    @property
+    def release_state(self) -> str:
+        if self._closed or self._device is None or not self.hardware:
+            return "RELEASED"
+        state = getattr(self._device, "release_state", "OPEN")
+        if state == "OPEN" and self._outer_timeout:
+            return "WAIT_TIMEOUT"
+        return state if state != "OPEN" or not self._closing else "CLOSE_REQUESTED"
+
+    def _close_failed(self, reason: str) -> None:
+        """Keep the first failure reason until a confirmed release; append the latest attempt's."""
+        if self._first_close_failure is None:
+            self._first_close_failure = reason
+        first = self._first_close_failure
+        self.close_incomplete = first if reason == first else f"{first}; latest attempt: {reason}"
+        logger.error("Orca close INCOMPLETE: %s", self.close_incomplete)
+
+    def close(self) -> bool:
+        """Release the device, owning the send boundary: no new send from the start of close, and the
+        device cleanup only after a send in progress returned. One budget (``ORCA_CLOSE_WAIT_S``) covers
+        the send lock and the device's own waits. False: not released; ``close_incomplete`` keeps why
+        until a later close() succeeds (only the unconfirmed steps are repeated, never a zero move)."""
+        if self._device is None or not self.hardware or self._closed:
+            return True
+        self.begin_close()
+        self._close_calls += 1
+        first_request = self._close_calls == 1  # decided before any wait: a retry never zero-moves
+        deadline = time.monotonic() + ORCA_CLOSE_WAIT_S
+        if not self._send_lock.acquire(timeout=ORCA_CLOSE_WAIT_S):
+            self._outer_timeout = True
+            self._close_failed(f"a send still in progress after {ORCA_CLOSE_WAIT_S:.1f} s: hand not released "
+                               "(host port open, torque not switched off by this process)")
+            return False
+        self._outer_timeout = False
+        try:
+            if isinstance(self._device, OrcaCoreHand):  # owns its transport and I/O lock: bounded waits
+                ok = self._device.close(timeout=max(0.0, deadline - time.monotonic()), zero_move=first_request)
+                reason = self._device.close_reason
+            else:
+                try:
+                    ok, reason = self._device.close() is not False, "device close returned False"
+                except Exception as exc:
+                    logger.exception("Orca device close failed")
+                    ok, reason = False, f"device close raised {exc!r}"
+            if ok:  # confirmed release: only now is the failure cleared
+                self._closed = True
+                self.close_incomplete = None
+                self._first_close_failure = None
+            else:
+                self._close_failed(reason or "device not released")
+            return ok
+        finally:
+            self._send_lock.release()
 
 
 class ReadOnlyViolation(RuntimeError):

@@ -232,6 +232,7 @@ class CombinedNeroOrcaSink(RecordableSink):
         self.hand_table_holds = 0  # dispatches that did so
         self.hand_feedback_error: str | None = None  # strict mode: why the mirror stopped
         self.hand_send_enabled = True  # False: Orca commands are not sent (the mirror still follows)
+        self.hand_close_incomplete: str | None = None  # close(): why the Orca was not released
         self._orca_wrist_override: float | None = None
         self._home_q = np.array(REST_QPOS, dtype=np.float64)
         if nero_output != "sim" and nero_device is None:
@@ -244,6 +245,10 @@ class CombinedNeroOrcaSink(RecordableSink):
         self._nero = NeroOutput(nero_output, nero_device, nero_speed_percent)
         self._orca = OrcaOutput(orca_output, orca_device)
         self._lock = threading.RLock()
+        self._close_lock = threading.Lock()  # one close() at a time; each stage runs once
+        self._opened = False  # connect() started: close() has something to release
+        self._periph_closed = False
+        self._nero_closed = False
         self._model: Any = None
         self._data: Any = None
         self._renderer: Any = None
@@ -280,6 +285,18 @@ class CombinedNeroOrcaSink(RecordableSink):
     def output_modes(self) -> dict[str, str]:
         return {"nero": self._nero.mode, "orca": self._orca.mode}
 
+    def stop_hand_output(self, reason: str, wait: bool = True) -> bool:
+        """Latch the Orca command output closed (stop, fault): see ``OrcaOutput.block_sends``."""
+        return self._orca.block_sends(reason, wait=wait)
+
+    @property
+    def hand_output_stopped(self) -> str | None:
+        return self._orca.send_blocked
+
+    @property
+    def hand_send_counts(self) -> dict:
+        return {**self._orca.send_counts, "blocked": self._orca.send_blocked}
+
     def set_orca_sample_callback(self, callback) -> bool:
         """Call ``callback(sample)`` after every hardware Orca reading (read-only driver: 17-axis
         evidence, ``hardware.orca_sample``). False if the Orca device does not provide samples."""
@@ -304,6 +321,7 @@ class CombinedNeroOrcaSink(RecordableSink):
         data = mujoco.MjData(model)
         self._model = model
         self._data = data
+        self._opened = True
         self._timestep = float(model.opt.timestep)
 
         if self._orca.hardware:
@@ -501,6 +519,7 @@ class CombinedNeroOrcaSink(RecordableSink):
                 # e.g. the idle hardware refresh failed: no further frame; the error goes to the main
                 # thread (``viewer_error``) and close() releases viewer, CAN and serial port once each
                 logger.exception("MuJoCo viewer update failed; stopping the viewer")
+                self._orca.block_sends(f"viewer error: {exc!r}", wait=False)  # before viewer_error is visible
                 self.viewer_error = exc
                 self._viewer_ended = True
                 self._viewer_stop.set()
@@ -846,6 +865,7 @@ class CombinedNeroOrcaSink(RecordableSink):
                 problem = self._hand_feedback_problem()
                 if problem:
                     # not applied: the mirror must not show a held pose as the current hand
+                    self._orca.block_sends("hand feedback invalid", wait=False)
                     self.hand_feedback_error = problem
                     self._viewer_stop.set()
                     logger.error("Orca readback INVALID: mirror stopped (%s)", problem)
@@ -934,14 +954,39 @@ class CombinedNeroOrcaSink(RecordableSink):
                 break
             try:
                 self.dispatch_action(latest)
-            except Exception:
+            except Exception as exc:
                 logger.exception("combined sink step failed")
+                self._orca.block_sends(f"sink step failed: {exc!r}")
                 break
             ticker.tick()
 
     def close(self) -> None:
-        if self._model is None:
-            return
+        """Close in stages, each done once: viewer / cameras, then the Nero link, then the Orca. A
+        stage that failed is retried by the next close(); the Orca is released only by its own close
+        (``hand_close_incomplete`` keeps why it was not, until a later close() releases it). New hand
+        goals are refused from the start of the first close."""
+        with self._close_lock:
+            if not self._opened:
+                return
+            self._orca.begin_close()  # attribute writes only: no new hand goal from here
+            if not self._periph_closed:
+                self._close_peripherals()
+                self._periph_closed = True
+            if not self._nero_closed:
+                try:
+                    self._nero.close()
+                    self._nero_closed = True
+                except Exception:
+                    logger.exception("Nero close failed (retried by the next close)")
+            try:  # separate from the Nero stage: its failure never skips the Orca release
+                released = self._orca.close()
+                reason = self._orca.close_incomplete
+            except Exception as exc:
+                logger.exception("Orca close failed")
+                released, reason = False, f"Orca close raised {exc!r}"
+            self.hand_close_incomplete = None if released else (reason or "Orca not released")
+
+    def _close_peripherals(self) -> None:
         self._viewer_stop.set()
         if self._viewer_thread is not None:
             self._viewer_thread.join(timeout=2.0)
@@ -963,8 +1008,6 @@ class CombinedNeroOrcaSink(RecordableSink):
         except Exception:
             logger.exception("Combined sink close failed")
         finally:
-            self._nero.close()
-            self._orca.close()
             self._model = None
             self._data = None
             self._renderer = None

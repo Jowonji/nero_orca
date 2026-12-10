@@ -289,7 +289,11 @@ class RealFollow:
         self.failure: BaseException | None = None
         self.counts = {"ticks": 0, "dispatch": 0, "feedback_stale": 0, "glove_hold": 0, "glove_hold_events": 0,
                        "feedback_recoveries": 0, "home_cancelled": 0, "hand_feedback_missing": 0,
-                       "hand_table_hold": 0, "home_table_cancelled": 0}
+                       "hand_table_hold": 0, "home_table_cancelled": 0, "hand_candidates_dropped": 0}
+        # True from a tick whose feedback (arm stale / hand incomplete) was invalid until the next valid
+        # tick: the glove candidate cached or queued meanwhile is dropped there, and the hand waits for a
+        # glove command polled after that tick.
+        self._feedback_gap = False
         self._hand_missing_logged = False
         sink.set_arm_clutch(False)  # start disengaged: the arm holds, the tracker is ignored
         sink.hand_send_enabled = False  # no Orca command before the first glove command
@@ -310,6 +314,7 @@ class RealFollow:
             except queue.Empty:
                 break
             if item is _SHUTDOWN:
+                self._stop_hand("shutdown item")
                 return False
             if isinstance(item, OrcaJointPositions):
                 self.hand, self.hand_at = item, now
@@ -355,6 +360,7 @@ class RealFollow:
                             logger.warning("home move cancelled: stale Nero feedback")
                         ik.recenter()
                     self.sink.hand_send_enabled = False
+                    self._feedback_gap = True
                     self.sink.refresh()
                     return True
             if self.sink._orca.hardware and not self._hand_feedback_ok():
@@ -363,9 +369,12 @@ class RealFollow:
                 with self.sink._lock:
                     self.sink._arm_ik.recenter()
                 self.sink.hand_send_enabled = False
+                self._feedback_gap = True
                 return True
             if self._viewer_failed():  # the viewer thread failed during this tick
                 return False
+            if self._feedback_gap:
+                self._drop_hand_candidate()
             self.sink.hand_send_enabled = self.glove_state == "live"
             cancels = getattr(self.sink._arm_ik, "home_table_cancels", 0)
             self.sink.dispatch_action(self.hand)
@@ -379,8 +388,28 @@ class RealFollow:
             return True
         except Exception as exc:  # fail-stop: no further commands from this loop
             self.failure = exc
+            self._stop_hand(f"control step failed: {exc!r}")
             logger.exception("real_follow control step failed: stopping, no further commands")
             return False
+
+    def _drop_hand_candidate(self) -> None:
+        """First valid tick after invalid feedback: the glove command held from before (taken while
+        the hand / arm state was unknown, or queued until this tick) is never sent. The hand command
+        output stays off (glove "none") until a glove command arrives on a later tick; it then passes
+        the usual gates (glove watchdog, table guard, send boundary)."""
+        self._feedback_gap = False
+        if self.hand_at is not None:
+            self.counts["hand_candidates_dropped"] += 1
+            logger.info("feedback valid again: earlier glove command dropped; the hand waits for a new one")
+        self.hand_at = None
+        self.glove_held = False
+
+    def _stop_hand(self, reason: str) -> None:
+        """Latch the Orca output closed: from here no hand command reaches the device."""
+        self.sink.hand_send_enabled = False
+        stop_output = getattr(self.sink, "stop_hand_output", None)
+        if stop_output is not None:
+            stop_output(reason)
 
     def _viewer_failed(self) -> bool:
         """The viewer thread stopped on an exception (``viewer_error``, e.g. its idle hardware
@@ -390,13 +419,15 @@ class RealFollow:
         if err is None:
             return False
         self.failure = err
-        self.sink.hand_send_enabled = False
+        self._stop_hand(f"viewer error: {err!r}")
         logger.error("viewer stopped on an error (%r): stopping, no further commands", err)
         return True
 
     def _hand_feedback_ok(self) -> bool:
-        """Read the Orca now; True when every joint came back finite. The mirror (and with it the
-        IK's table guard) is then set to this reading and the arm feedback before the IK step."""
+        """Read the Orca now; True when every joint of this reading came back finite. Validating
+        drivers (REAL: strict reads; shadow: read-only driver) report a failed or invalid joint as
+        NaN in the same reading, never as 0 or a held value. The mirror (and with it the IK's table
+        guard) is then set to this reading and the arm feedback before the IK step."""
         sink = self.sink
         try:
             deg = sink._orca.refresh()
@@ -434,6 +465,7 @@ class RealFollow:
                 stop.set()
                 break
             stop.wait(max(0.0, period - (time.monotonic() - t0)))
+        self._stop_hand("stop")
 
 
 class RealKeyCommands(KeyCommands):
@@ -478,6 +510,19 @@ class RealKeyCommands(KeyCommands):
             sink.set_arm_clutch(False)
             sink.home_arm()
             print("[key] home: arm returns slowly (0.5 rad/s); clutch stays OPEN, press c to follow", flush=True)
+
+
+class HaltEvent(threading.Event):
+    """The run's stop event: ``set()`` first latches the Orca output closed (no lock, no logging:
+    safe from the SIGINT handler), so no hand command is sent once a stop is visible to any thread."""
+
+    def __init__(self, sink) -> None:
+        super().__init__()
+        self._sink = sink
+
+    def set(self) -> None:
+        self._sink.stop_hand_output("stop signal", wait=False)
+        super().set()
 
 
 def guarded(target: Callable[[], None], stop: threading.Event, name: str, failures: list) -> Callable[[], None]:
@@ -547,7 +592,7 @@ def main(argv: list[str] | None = None) -> None:
     sink = make_sink(args.nero_output, args.orca_output, table_z, args.hand_home, nero_can=args.nero_can,
                      nero_speed=args.nero_speed, control_hz=args.control_hz, show_viewer=args.viewer,
                      orca_model_path=args.orca_model_path)
-    stop = threading.Event()
+    stop = HaltEvent(sink)
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     actions: queue.Queue = queue.Queue(maxsize=8)
     cli = None
@@ -620,11 +665,17 @@ def main(argv: list[str] | None = None) -> None:
     finally:
         stop.set()
         if cli is not None:
-            cli.stop()
+            try:
+                cli.stop()
+            except Exception:  # must not skip releasing the devices
+                logger.exception("tracker client stop failed")
         sink.close()
+        if sink.hand_close_incomplete:
+            print(f"ORCA hand NOT released: {sink.hand_close_incomplete}", flush=True)
         if loop is not None:
             print(f"real_follow: {loop.counts}" + (f", stopped by {loop.failure!r}" if loop.failure else "")
                   + (f", thread failures {failures}" if failures else ""))
+        print(f"orca sends: {sink.hand_send_counts}")
         if log is not None and log.rows["t"]:
             ik = sink._arm_ik
             meta = {"argv": sys.argv, "entry": "real_follow", "ik_target": IK_TARGET, "mode": "position-first",
