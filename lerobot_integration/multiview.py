@@ -139,6 +139,12 @@ class TimedSource:
         if self.seq_contract not in SEQ_CONTRACTS:
             raise ValueError(f"seq_contract must be one of {SEQ_CONTRACTS}")
         self.last: CameraFrame | None = None
+        self.node = None  # camera_input.VideoNode the device view was verified on (device only)
+
+    def begin(self, t: float) -> None:
+        """Episode start: a source with a capture stamp drops frames captured before ``t``."""
+        if hasattr(self.source, "begin"):
+            self.source.begin(t)
 
     def read(self) -> tuple[np.ndarray, float]:
         self.last = None
@@ -151,16 +157,28 @@ class TimedSource:
         return frame.image, frame.host_receive
 
 
-def device_camera_sources(zed_camera: Any, gemini_camera: Any) -> dict[str, TimedSource]:
-    """Contract sources from cameras the operator already connected (opens nothing).
+def device_camera_sources(zed_camera: Any, gemini_camera: Any, *, nodes: list | None = None,
+                          rules: dict | None = None, max_image_age_s: float = 0.2) -> dict[str, TimedSource]:
+    """Contract sources from cameras the operator already connected (opens no camera).
 
-    ZED2i over UVC gives a side-by-side frame -> left half. Neither LeRobot camera exposes a
+    Each camera must be open on the one node whose USB interface (sensor type) and Pixel Format
+    match its rule (``camera_input.DEFAULT_RULES``); an index, a by-id link that now points at IR,
+    zero or several candidates are refused (``NodeSelectionError``). ``nodes`` defaults to the
+    live sysfs listing. ZED2i over UVC gives a side-by-side frame -> left half. Frames carry the
+    LeRobot capture stamp for the episode start gate (``camera_input.FreshCameraSource``); no
     device stamp, so device_capture stays None until the SDK time base is measured (D18).
     """
-    return {
-        GLOBAL_RGB: TimedSource(LeRobotCameraSource(zed_camera, crop="left_half"), "device"),
-        LOCAL_RGB: TimedSource(LeRobotCameraSource(gemini_camera), "device"),
-    }
+    from .camera_input import DEFAULT_RULES, FreshCameraSource, check_camera_node, list_nodes, select_node
+
+    rules = rules or DEFAULT_RULES
+    nodes = list_nodes() if nodes is None else nodes
+    out = {}
+    for key, cam, crop in ((GLOBAL_RGB, zed_camera, "left_half"), (LOCAL_RGB, gemini_camera, None)):
+        node = select_node(nodes, rules[key])
+        check_camera_node(cam, node, rules[key].fourcc)
+        out[key] = TimedSource(FreshCameraSource(cam, crop=crop, max_age_s=max_image_age_s), "device")
+        out[key].node = node
+    return out
 
 
 def fake_image(spec: CameraSpec, seq: int) -> np.ndarray:
@@ -333,6 +351,7 @@ class RecorderConfig:
     max_camera_state_skew_s: float | None = None  # |host receive - state reference|, default 1 / fps
     max_camera_camera_skew_s: float | None = None  # default 1 / fps
     image_writer_threads: int = 4
+    preflight_frames: int = 5  # frames read per device view before the dataset is created
 
     def __post_init__(self) -> None:
         if self.action_label not in ACTION_LABELS:
@@ -397,6 +416,15 @@ class MultiViewRecorder:
         root = Path(root)
         if root.exists():
             raise FileExistsError(f"{root} exists; choose a new output path")
+        preflight_report = None
+        device = {k: s for k, s in sources.items() if s.provenance == "device"}
+        if device:  # before the dataset exists: a wrong node / IR / flat view leaves nothing on disk
+            from .camera_input import preflight
+
+            if any(s.node is None for s in device.values()):
+                raise ValueError("device views need a verified node (use device_camera_sources)")
+            preflight_report = preflight(device, frames=cfg.preflight_frames,
+                                         shapes={k: CAMERA_BY_KEY[k].shape for k in device})
         self.root, self.robot, self.sources, self.cfg = root, robot, sources, cfg
         feats = dataset_features()
         feats[TIMING_KEY] = {"dtype": "float64", "shape": (len(TIMING_NAMES),), "names": list(TIMING_NAMES)}
@@ -418,7 +446,9 @@ class MultiViewRecorder:
             "backend_modes": {"nero": modes[0], "orca": modes[1]},
             "allow_real_dispatch": bool(getattr(robot.backend, "allow_real_dispatch", False)),
             "cameras": {c.key: {"dataset_key": c.dataset_key, "device": DEVICE_CAMERAS[c.key],
-                                "shape": list(c.shape), "provenance": provs[c.key]} for c in CAMERAS},
+                                "shape": list(c.shape), "provenance": provs[c.key],
+                                "node": asdict(sources[c.key].node) if sources[c.key].node else None} for c in CAMERAS},
+            "camera_preflight": preflight_report,
             "real_training_eligible": (cfg.action_label == "delivered" and all(p == "device" for p in provs.values())
                                        and tuple(modes) == ("real", "real")),
             "joint_names": list(JOINT_NAMES), "units": "deg",
@@ -453,7 +483,8 @@ class MultiViewRecorder:
     # from hardware.py) are compared with each other; a device capture stamp is compared only with
     # earlier stamps of the same camera. The observation window [obs_request, obs_done], measured
     # by the robot around every read, is the reference all host stamps must fall into.
-    def _diagnose_obs(self, step: int, meta, frames: dict[str, CameraFrame | None], prev: dict | None) -> dict:
+    def _diagnose_obs(self, step: int, meta, frames: dict[str, CameraFrame | None], prev: dict | None,
+                      start: dict | None = None) -> dict:
         cfg = self.cfg
         problems = list(meta.problems)
         t0, t1 = meta.t_request, meta.t_done
@@ -490,6 +521,17 @@ class MultiViewRecorder:
             if src.seq_contract != "none" and f.seq is None:
                 problems.append(f"{key}: sequence missing (source contract {src.seq_contract})")
             p = (prev or {}).get("cameras", {}).get(key)
+            s0 = (start or {}).get(key) if prev is None else None
+            if s0 and ((f.seq is not None and f.seq == s0["seq"]) or c["digest"] == s0["digest"]):
+                # only identity is compared across the start: the earlier frame may itself have been faulty
+                problems.append(f"{key}: frame reused from before the episode start")
+            if src.provenance == "device":
+                from .camera_input import is_grey, structure_problems
+
+                bad = structure_problems(f.image)
+                problems += [f"{key}: {b}" for b in bad]
+                if not bad and is_grey(f.image):
+                    problems.append(f"{key}: grey frame (R=G=B), not an RGB view")
             if p:
                 if f.seq is not None and p["seq"] is not None:
                     d = f.seq - p["seq"]
@@ -552,7 +594,15 @@ class MultiViewRecorder:
         aborted: str | None = None
         interrupt: BaseException | None = None
         prev = None
-        t_next = time.monotonic()
+        # Start gate: the last frame each view gave before this episode (previous episode or
+        # preflight) is the reference for step 0, so a frame left over from before the start is
+        # "reused", not new; a source with a capture stamp drops frames captured before t_begin.
+        start = {k: {"seq": s.last.seq, "digest": _digest(s.last.image)}
+                 for k, s in self.sources.items() if s.last is not None}
+        t_begin = time.monotonic()
+        for s in self.sources.values():
+            s.begin(t_begin)
+        t_next = t_begin
         try:
             for step in range(frames):
                 delay = t_next - time.monotonic()
@@ -562,7 +612,7 @@ class MultiViewRecorder:
                 obs = self.robot.get_observation()
                 meta = self.robot.last_observation_meta
                 cam_frames = {k: s.last for k, s in self.sources.items()}
-                log = self._diagnose_obs(step, meta, cam_frames, prev)  # before any action is sent
+                log = self._diagnose_obs(step, meta, cam_frames, prev, start)  # before any action is sent
                 state = np.array([obs[n] for n in JOINT_NAMES], dtype=np.float32)
                 log["obs"]["state"] = [_json_num(x) for x in state]
                 logs.append(log)
